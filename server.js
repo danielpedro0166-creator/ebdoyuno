@@ -8,9 +8,6 @@ const E = process.env, BASE = E.BASE_URL || 'http://localhost:3000';
 const DATA_DIR = path.resolve(E.DATA_DIR || path.join(__dirname, 'data'));
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const UP = path.join(DATA_DIR, 'uploads'); fs.mkdirSync(UP, { recursive: true });
-const DISCORD_EMOJIS_FILE = path.join(DATA_DIR, 'discord-emojis.json');
-const DISCORD_EMOJIS = fs.existsSync(DISCORD_EMOJIS_FILE) ? JSON.parse(fs.readFileSync(DISCORD_EMOJIS_FILE, 'utf8')) : {};
-const DISCORD_EMOJI_FALLBACKS = { eb_medal: '🎖️', eb_gift: '🎁', eb_cross: '❌', eb_check: '✅', eb_sparkle: '✨', eb_star: '⭐' };
 const db = new DatabaseSync(path.join(DATA_DIR, 'eb.db'));
 db.exec(`
 PRAGMA journal_mode=WAL;
@@ -47,6 +44,7 @@ const cdpLeft = (rid, cid) => {
   const f = one('SELECT MAX(at) t FROM cdp_free WHERE roblox_id=? AND community_id=?', rid, cid).t || 0;
   return f >= l ? 0 : Math.max(0, l + c.m * 60 - Math.floor(Date.now() / 1000));
 };
+db.exec('CREATE TABLE IF NOT EXISTS guild_cfg(guild_id TEXT PRIMARY KEY, verified_role TEXT, unverified_role TEXT, nick INTEGER DEFAULT 1)');
 // ---------- helpers ----------
 const jget = async (u, o) => { const r = await fetch(u, o); if (!r.ok) throw new Error(`${r.status} ${u}`); return r.json(); };
 const robloxByName = async n => (await jget('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ usernames: [n], excludeBannedUsers: true }) })).data[0];
@@ -56,12 +54,7 @@ async function discord(method, p, body) {
   if (!E.DISCORD_BOT_TOKEN) return null;
   try { const r = await fetch('https://discord.com/api/v10' + p, { method, headers: { Authorization: 'Bot ' + E.DISCORD_BOT_TOKEN, 'content-type': 'application/json' }, body: body && JSON.stringify(body) }); return r.ok ? r.json() : null; } catch { return null; }
 }
-const formatDiscordEmojis = text => String(text).replace(/:eb_([a-z0-9_]+):/gi, (token, suffix) => {
-  const name = `eb_${suffix.toLowerCase()}`, emoji = DISCORD_EMOJIS[name];
-  if (emoji && /^\d+$/.test(String(emoji.id))) return `<${emoji.animated ? 'a' : ''}:${name}:${emoji.id}>`;
-  return DISCORD_EMOJI_FALLBACKS[name] || token;
-});
-const say = (ch, c) => ch && discord('POST', `/channels/${ch}/messages`, { content: formatDiscordEmojis(c), allowed_mentions: { parse: [] } });
+const say = (ch, c) => ch && discord('POST', `/channels/${ch}/messages`, { content: c, allowed_mentions: { parse: [] } });
 const notify = c => say(getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID, c);
 async function syncRanks(cid) {
   const c = one('SELECT * FROM communities WHERE id=?', cid);
@@ -83,7 +76,7 @@ const needAdmin = (q, r, n) => needVerified(q, r, () => q.user.is_admin ? n() : 
 const wrap = f => (q, r) => f(q, r).catch(e => { console.error(e); r.status(500).json({ error: 'Erro interno ou falha ao consultar Roblox/Discord.' }); });
 
 app.post('/api/logout', (req, res) => { run('DELETE FROM sessions WHERE token=?', cookies(req).s || ''); res.json({ ok: 1 }); });
-app.get('/api/me', (req, res) => res.json(req.user ? { id: req.user.id, roblox: req.user.roblox_name, verified: !!req.user.verified, admin: !!req.user.is_admin, blocked: !!req.user.blocked } : null));
+app.get('/api/me', (req, res) => res.json(req.user ? { id: req.user.id, roblox: req.user.roblox_name, discord: req.user.discord_name || null, verified: !!req.user.verified, admin: !!req.user.is_admin, blocked: !!req.user.blocked } : null));
 
 // ---------- login/verificação Roblox (código na bio) ----------
 app.post('/api/verify/start', wrap(async (req, res) => {
@@ -157,7 +150,7 @@ app.post('/api/requests', needVerified, wrap(async (req, res) => {
     } catch (e) { bad(nick, 'Falha ao consultar o Roblox.'); }
   }
   const good = out.filter(x => x.ok); if (!good.length) fs.unlinkSync(path.join(UP, file));
-  else { log(U.roblox_name, 'entrega', `${good.length} militar(es) em ${c.name}`); notify(`:eb_medal: **Entrega de patentes** — ${c.name}\nPor **${U.roblox_name}**\n${good.map(x => `• **${x.nick}**: ${x.msg}`).join('\n')}\nMotivo: ${reason}`); }
+  else { log(U.roblox_name, 'entrega', `${good.length} militar(es) em ${c.name}`); notify(`🎖️ **Entrega de patentes** — ${c.name}\nPor **${U.roblox_name}**\n${good.map(x => `• **${x.nick}**: ${x.msg}`).join('\n')}\nMotivo: ${reason}`); }
   res.json({ results: out });
 }));
 
@@ -196,7 +189,7 @@ app.post('/api/codes/redeem', needVerified, wrap(async (req, res) => {
     prize = `Promoção: ${cur.name} → ${nxt.name} (${com.name})`;
   }
   run('INSERT INTO redemptions(code,user_id,nick,prize) VALUES(?,?,?,?)', c.code, U.id, U.roblox_name, prize); run('UPDATE rcodes SET uses=uses+1 WHERE code=?', c.code);
-  log(U.roblox_name, 'codigo_resgatado', c.code); notify(`:eb_gift: **${U.roblox_name}** resgatou um código: ${prize}`); res.json({ prize });
+  log(U.roblox_name, 'codigo_resgatado', c.code); notify(`🎟️ **${U.roblox_name}** resgatou um código: ${prize}`); res.json({ prize });
 }));
 app.get('/api/codes/info', needVerified, (req, res) => res.json({ mine: q('SELECT prize,at FROM redemptions WHERE user_id=? ORDER BY id DESC LIMIT 20', req.user.id), recent: q('SELECT nick,prize,at FROM redemptions ORDER BY id DESC LIMIT 10'), live: one('SELECT COUNT(*) n FROM rcodes WHERE active=1 AND uses<max_uses AND (expires=0 OR expires>?)', Date.now()).n }));
 
@@ -239,6 +232,41 @@ app.post('/api/shop/buy/:id', needVerified, (req, res) => {
   log(U.roblox_name, 'compra', it.name); res.json({ ok: 1 });
 });
 
+async function dapi(method, p, body) {
+  if (!E.DISCORD_BOT_TOKEN) throw new Error('Defina DISCORD_BOT_TOKEN no .env.');
+  const r = await fetch('https://discord.com/api/v10' + p, { method, headers: { Authorization: 'Bot ' + E.DISCORD_BOT_TOKEN, 'content-type': 'application/json', 'X-Audit-Log-Reason': 'Verificacao EB' }, body: body && JSON.stringify(body) });
+  const t = await r.text(); if (!r.ok) throw new Error(`Discord ${r.status}: ${t.slice(0, 160)}`); return t ? JSON.parse(t) : {};
+}
+async function syncMember(U) {
+  const res = []; if (!U.discord_id || !E.DISCORD_BOT_TOKEN) return res;
+  const main = one('SELECT * FROM communities WHERE is_main=1 AND active=1') || one('SELECT * FROM communities WHERE active=1');
+  const role = main ? await robloxRole(U.roblox_id, main.group_id).catch(() => null) : null;
+  const nick = ((role ? `[${role.name.match(/^\[(.*?)\]/)?.[1] || role.name}] ` : '') + U.roblox_name).slice(0, 32);
+  for (const g of q('SELECT * FROM guild_cfg')) {
+    try {
+      if (g.verified_role) await dapi('PUT', `/guilds/${g.guild_id}/members/${U.discord_id}/roles/${g.verified_role}`);
+      if (g.unverified_role) await dapi('DELETE', `/guilds/${g.guild_id}/members/${U.discord_id}/roles/${g.unverified_role}`);
+      if (g.nick) await dapi('PATCH', `/guilds/${g.guild_id}/members/${U.discord_id}`, { nick }).catch(() => {});
+      res.push({ guild: g.guild_id, ok: true });
+    } catch (e) { res.push({ guild: g.guild_id, ok: false, msg: e.message.slice(0, 80) }); }
+  }
+  return res;
+}
+app.get('/auth/discord', (req, res) => {
+  if (!req.user || !req.user.verified) return res.redirect('/');
+  const st = crypto.randomBytes(16).toString('hex'); res.setHeader('Set-Cookie', `st=${st}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600`);
+  res.redirect('https://discord.com/oauth2/authorize?' + new URLSearchParams({ client_id: E.DISCORD_CLIENT_ID || '', response_type: 'code', scope: 'identify', redirect_uri: BASE + '/auth/callback', state: st }));
+});
+app.get('/auth/callback', wrap(async (req, res) => {
+  if (!req.user || !req.query.code || req.query.state !== cookies(req).st) return res.status(400).send('Sessão ou estado inválido. Volte ao site e tente de novo.');
+  const tk = await jget('https://discord.com/api/oauth2/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: E.DISCORD_CLIENT_ID, client_secret: E.DISCORD_CLIENT_SECRET, grant_type: 'authorization_code', code: req.query.code, redirect_uri: BASE + '/auth/callback' }) });
+  const d = await jget('https://discord.com/api/users/@me', { headers: { Authorization: 'Bearer ' + tk.access_token } });
+  if (one('SELECT 1 FROM users WHERE discord_id=? AND id<>?', d.id, req.user.id)) return res.status(409).send('Este Discord já está vinculado a outra conta.');
+  run('UPDATE users SET discord_id=?,discord_name=? WHERE id=?', d.id, d.username, req.user.id);
+  await syncMember({ ...req.user, discord_id: d.id }).catch(() => {}); log(req.user.roblox_name, 'discord_vinculado', d.username); res.redirect('/');
+}));
+app.post('/api/discord/sync', needVerified, wrap(async (req, res) => { if (!req.user.discord_id) return res.status(400).json({ error: 'Vincule seu Discord primeiro.' }); res.json({ results: await syncMember(req.user) }); }));
+
 // ---------- admin ----------
 const A = express.Router(); app.use('/api/admin', needAdmin, A);
 A.post('/requests/:id/decision', wrap(async (req, res) => {
@@ -246,7 +274,7 @@ A.post('/requests/:id/decision', wrap(async (req, res) => {
   const adm = req.user.roblox_name, note = String(req.body.note || '').slice(0, 300);
   if (!req.body.approve) {
     run("UPDATE requests SET status='rejeitada',admin_nick=?,admin_note=?,decided_at=CURRENT_TIMESTAMP WHERE id=?", adm, note, r.id);
-    log(adm, 'rejeicao', '#' + r.id); notify(`:eb_cross: Solicitação **#${r.id}** (${r.target_nick}) **rejeitada** por ${adm}. ${note}`); return res.json({ ok: 1 });
+    log(adm, 'rejeicao', '#' + r.id); notify(`❌ Solicitação **#${r.id}** (${r.target_nick}) **rejeitada** por ${adm}. ${note}`); return res.json({ ok: 1 });
   }
   let rs = 'apenas_aprovada', msg = 'Aprovada; entrega no Roblox não executada (sem ROBLOX_API_KEY).';
   const c = one('SELECT * FROM communities WHERE id=?', r.community_id);
@@ -257,7 +285,7 @@ A.post('/requests/:id/decision', wrap(async (req, res) => {
     } catch (e) { rs = 'falhou_no_roblox'; msg = String(e.message); }
   }
   run("UPDATE requests SET status='aprovada',roblox_status=?,roblox_msg=?,admin_nick=?,admin_note=?,decided_at=CURRENT_TIMESTAMP WHERE id=?", rs, msg, adm, note, r.id);
-  log(adm, 'aprovacao', `#${r.id} ${rs}`); notify(`:eb_check: Solicitação **#${r.id}** (${r.target_nick}: ${r.old_rank} → ${r.new_rank}) **aprovada** por ${adm}. Roblox: **${rs}** — ${msg}`);
+  log(adm, 'aprovacao', `#${r.id} ${rs}`); notify(`✅ Solicitação **#${r.id}** (${r.target_nick}: ${r.old_rank} → ${r.new_rank}) **aprovada** por ${adm}. Roblox: **${rs}** — ${msg}`);
   res.json({ ok: 1, roblox_status: rs, msg });
 }));
 A.post('/communities', (req, res) => {
@@ -299,15 +327,46 @@ A.get('/bot', wrap(async (_q, res) => { const me = E.DISCORD_BOT_TOKEN ? await d
 A.post('/bot', (req, res) => { const b = req.body; [['log_channel', 'log'], ['announce_channel', 'announce']].forEach(([k, f]) => /^\d{0,25}$/.test(String(b[f] || '')) && setS(k, b[f] || '')); if ('store' in b) setS('store_open', b.store ? '1' : '0'); log(req.user.roblox_name, 'config_bot', 'canais/loja'); res.json({ ok: 1 }); });
 A.post('/bot/test', wrap(async (_q, res) => {
   const ch = getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID; if (!E.DISCORD_BOT_TOKEN || !ch) return res.status(400).json({ error: 'Defina DISCORD_BOT_TOKEN no .env e o ID do canal de logs.' });
-  (await say(ch, ':eb_check: Teste do bot do EB do YUNO')) ? res.json({ ok: 1 }) : res.status(400).json({ error: 'O Discord recusou. Confira o token, a permissão de enviar mensagens e o ID do canal.' });
+  (await discord('POST', `/channels/${ch}/messages`, { content: '✅ Teste do bot do EB do YUNO' })) ? res.json({ ok: 1 }) : res.status(400).json({ error: 'O Discord recusou. Confira o token, a permissão de enviar mensagens e o ID do canal.' });
 }));
 A.post('/posts', (req, res) => {
   const b = req.body, k = b.kind === 'novidade' ? 'novidade' : 'canal', t = String(b.title || '').trim().slice(0, 120), body = String(b.body || '').trim().slice(0, 3000); if (!t || !body) return res.status(400).json({ error: 'Título e texto são obrigatórios.' });
   run('INSERT INTO posts(kind,title,body,author) VALUES(?,?,?,?)', k, t, body, req.user.roblox_name); log(req.user.roblox_name, 'publicacao', t);
-  if (k === 'canal') say(getS('announce_channel'), `:eb_sparkle: **${t}**\n${body}`); res.json({ ok: 1 });
+  if (k === 'canal') say(getS('announce_channel'), `📢 **${t}**\n${body}`); res.json({ ok: 1 });
 });
 A.delete('/posts/:id', (req, res) => { run('DELETE FROM posts WHERE id=?', +req.params.id); res.json({ ok: 1 }); });
 A.put('/shop/:id', (req, res) => { run('UPDATE shop SET price=? WHERE id=?', Math.max(0, +req.body.price || 0), +req.params.id); log(req.user.roblox_name, 'preco_loja', '#' + req.params.id); res.json({ ok: 1 }); });
+
+A.get('/guilds', wrap(async (_q, res) => res.json((await dapi('GET', '/users/@me/guilds')).map(g => ({ id: g.id, name: g.name })))));
+A.get('/guilds/:id', wrap(async (req, res) => {
+  const id = req.params.id; if (!/^\d+$/.test(id)) return res.sendStatus(400);
+  const [roles, chs] = await Promise.all([dapi('GET', `/guilds/${id}/roles`), dapi('GET', `/guilds/${id}/channels`)]);
+  res.json({ roles: roles.filter(r => r.name !== '@everyone' && !r.managed).sort((a, b) => b.position - a.position).map(r => ({ id: r.id, name: r.name })), channels: chs.filter(c => c.type === 0 || c.type === 5).map(c => ({ id: c.id, name: c.name })), cfg: one('SELECT * FROM guild_cfg WHERE guild_id=?', id) || {} });
+}));
+A.post('/guilds/:id/cfg', (req, res) => {
+  const b = req.body, id = req.params.id, ok = v => /^\d{0,25}$/.test(String(v || '')) ? String(v || '') : ''; if (!/^\d+$/.test(id)) return res.sendStatus(400);
+  run('INSERT INTO guild_cfg(guild_id,verified_role,unverified_role,nick) VALUES(?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET verified_role=excluded.verified_role,unverified_role=excluded.unverified_role,nick=excluded.nick', id, ok(b.verified), ok(b.unverified), b.nick ? 1 : 0);
+  log(req.user.roblox_name, 'config_servidor', id); res.json({ ok: 1 });
+});
+const tx = x => String(x || '').slice(0, 2000), https = u => /^https:\/\//.test(String(u || ''));
+function blockJson(b) {
+  if (b.type === 'text') return { type: 10, content: tx(b.content) || '-' };
+  if (b.type === 'sep') return { type: 14, divider: true, spacing: 1 };
+  if (b.type === 'image' && https(b.url)) return { type: 12, items: [{ media: { url: b.url } }] };
+  if (b.type === 'section' && https(b.url)) return { type: 9, components: [{ type: 10, content: tx(b.content) || '-' }], accessory: { type: 11, media: { url: b.url } } };
+  if (b.type === 'section') return { type: 10, content: tx(b.content) || '-' };
+  if (b.type === 'buttons') { const it = (b.items || []).filter(x => https(x.url)).slice(0, 5).map(x => ({ type: 2, style: 5, label: String(x.label || 'Abrir').slice(0, 80), url: x.url })); return it.length ? { type: 1, components: it } : null; }
+  return null;
+}
+A.post('/send', wrap(async (req, res) => {
+  const b = req.body, err = m => res.status(400).json({ error: m }); if (!/^\d+$/.test(String(b.channel))) return err('Escolha o servidor e o canal.');
+  let comps;
+  if (b.raw) { try { comps = JSON.parse(b.raw); if (!Array.isArray(comps)) throw 0; } catch { return err('JSON inválido: use uma lista de componentes.'); } }
+  else { const kids = (b.blocks || []).map(blockJson).filter(Boolean); if (!kids.length) return err('Adicione ao menos um componente.'); comps = [{ type: 17, accent_color: parseInt(String(b.color || '#ffd23f').replace('#', ''), 16) || 0xffd23f, components: kids }]; }
+  try { await dapi('POST', `/channels/${b.channel}/messages`, { flags: 32768, components: comps, allowed_mentions: { parse: [] } }); } catch (e) { return err(e.message); }
+  if (b.publish) { const t = (b.blocks || []).filter(x => x.type === 'text' || x.type === 'section').map(x => x.content).join('\n\n'); if (t) run('INSERT INTO posts(kind,title,body,author) VALUES(?,?,?,?)', 'canal', t.split('\n')[0].replace(/[#*_`]/g, '').trim().slice(0, 120) || 'Aviso', t.slice(0, 3000), req.user.roblox_name); }
+  log(req.user.roblox_name, 'mensagem_bot', String(b.channel)); res.json({ ok: 1 });
+}));
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.listen(+E.PORT || 3000, () => console.log('EB do YUNO rodando em ' + BASE));
