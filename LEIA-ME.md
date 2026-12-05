@@ -10,7 +10,7 @@
 - Mostra todas as telas com dados fictícios. Nada é salvo e nenhum acesso real é liberado.
 
 ## Variáveis (.env no computador, Variables no Railway)
-BASE_URL, DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, DISCORD_BOT_TOKEN, DISCORD_LOG_CHANNEL_ID,
+BASE_URL, DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, DISCORD_PUBLIC_KEY, DISCORD_BOT_TOKEN, DISCORD_LOG_CHANNEL_ID,
 ADMIN_ROBLOX_NAMES, OWNER_ROBLOX_ID (ID numérico do dono, libera a tag Criador do site),
 MAIN_GROUP_ID, DIVISION_NAME, DIVISION_GROUP_ID, ROBLOX_API_KEY.
 No Railway não defina PORT. Monte um Volume em /app/data (banco e comprovantes).

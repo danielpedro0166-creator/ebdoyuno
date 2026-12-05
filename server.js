@@ -65,6 +65,9 @@ db.exec("UPDATE users SET verif_status='aprovada' WHERE verified=1 AND verif_sta
 run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.1.0', '05/12/2026', JSON.stringify({
   novidades: ['Central de Atendimento (tickets): protocolo automático, 9 categorias, anexos de imagem, atribuição, encaminhamento, encerramento, reabertura autorizada, avaliação e histórico', 'Aba Admin com três áreas independentes: Central de Tickets, Central de Verificação e Painel Administrativo, com contadores', 'Central de Verificação: aprovação manual opcional, busca por nick, ID Roblox e Discord, desvinculação autorizada e registro de tentativas duplicadas', 'Permissões por módulo (atendimento, responsável pelos atendimentos, verificações) validadas no servidor', 'Notificações de atendimento e de verificação'],
   melhorias: ['Menu lateral reorganizado em grupos', 'Filtros e pesquisa no histórico administrativo'], correcoes: [], modulos: ['Atendimento', 'Central de gerenciamento', 'Permissões'] }));
+run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.2.0', '05/12/2026', JSON.stringify({
+  novidades: ['Painel de atendimento no Discord: botão que abre um tópico privado por atendimento, com Assumir, Encerrar e avaliação por estrelas, ligado à Central de Tickets do site', 'Painel de verificação no Discord: o jogador informa o nick, coloca o código na bio do Roblox e confirma, sem sair do Discord', 'Configuração dos painéis pelo site: servidor, canal, textos, cor e cargo da equipe, com publicar, atualizar e remover'],
+  melhorias: ['Interações do Discord validadas por assinatura digital', 'Tentativas de vincular contas já usadas são recusadas e registradas'], correcoes: [], modulos: ['Painéis do Discord'] }));
 const MODS = ['tickets', 'tickets_admin', 'verificacao'];
 const hasPerm = (u, m) => !!u && (!!u.is_admin || isOwner(u) || !!one('SELECT 1 FROM perms WHERE user_id=? AND module=?', u.id, m));
 const needPerm = m => (req, res, next) => needVerified(req, res, () => hasPerm(req.user, m) ? next() : res.status(403).json({ error: 'Sem permissão para este módulo.' }));
@@ -72,6 +75,8 @@ const notifyUser = (uid, text) => run('INSERT INTO notifs(user_id,text,at) VALUE
 const vlog = (u, status, note, by) => run('INSERT INTO verif_log(user_id,roblox_id,roblox_name,discord_id,status,note,by_nick) VALUES(?,?,?,?,?,?,?)', u.id, u.roblox_id, u.roblox_name, u.discord_id || null, status, note, by);
 const CATS = ['Dúvidas gerais', 'Problemas com conta', 'Problemas com patente', 'Problemas com divisão', 'Solicitação administrativa', 'Denúncias', 'Problemas com moedas', 'Problemas com integração Roblox', 'Problemas com Discord'];
 const saveImg = (data, pre) => { const m = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(data || ''); if (!m) return null; const b = Buffer.from(m[2], 'base64'); if (b.length > 2e6) return null; const f = pre + crypto.randomUUID() + '.' + (m[1] === 'jpeg' ? 'jpg' : m[1]); fs.writeFileSync(path.join(UP, f), b); return f; };
+for (const a of ['ALTER TABLE tickets ADD COLUMN thread_id TEXT', 'ALTER TABLE tickets ADD COLUMN guild_id TEXT', 'ALTER TABLE codes ADD COLUMN discord_id TEXT']) try { db.exec(a); } catch {}
+db.exec('CREATE TABLE IF NOT EXISTS panels(id INTEGER PRIMARY KEY, guild_id TEXT, kind TEXT, channel_id TEXT, message_id TEXT, title TEXT, description TEXT, button TEXT, color TEXT, staff_role TEXT, UNIQUE(guild_id,kind))');
 // ---------- helpers ----------
 const jget = async (u, o) => { const r = await fetch(u, o); if (!r.ok) throw new Error(`${r.status} ${u}`); return r.json(); };
 const robloxByName = async n => (await jget('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ usernames: [n], excludeBannedUsers: true }) })).data[0];
@@ -94,7 +99,7 @@ const words = s => s.trim().split(/\s+/).filter(Boolean).length;
 const rl = new Map(); const limited = (k, n, ms) => { const t = Date.now(), a = (rl.get(k) || []).filter(x => t - x < ms); a.push(t); rl.set(k, a); return a.length > n; };
 
 // ---------- app / auth ----------
-const app = express(); app.set('trust proxy', 1); app.use(express.json({ limit: '7mb' }));
+const app = express(); app.set('trust proxy', 1); app.use(express.json({ limit: '7mb', verify: (req, _res, buf) => { req.raw = buf; } }));
 const cookies = req => Object.fromEntries((req.headers.cookie || '').split(';').map(s => s.trim().split('=')).filter(x => x[0]));
 const setSess = (res, uid, ua = '') => { const t = crypto.randomBytes(32).toString('hex'); run('INSERT INTO sessions(token,user_id,expires,ua,created) VALUES(?,?,?,?,?)', t, uid, Date.now() + 7 * 864e5, String(ua).slice(0, 160), Date.now()); res.setHeader('Set-Cookie', `s=${t}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800${BASE.startsWith('https') ? '; Secure' : ''}`); };
 app.use((req, _res, next) => { const s = one('SELECT * FROM sessions WHERE token=? AND expires>?', cookies(req).s || '', Date.now()); req.user = s ? one('SELECT * FROM users WHERE id=?', s.user_id) : null; next(); });
@@ -454,6 +459,75 @@ app.post('/api/admin/verif/:id/unlink', needPerm('verificacao'), (req, res) => {
   vlog(u, 'desvinculado_' + what, 'autorizado pela equipe', req.user.roblox_name); notifyUser(u.id, `Seu ${what === 'roblox' ? 'Roblox' : 'Discord'} foi desvinculado pela equipe.`); log(req.user.roblox_name, 'desvinculacao_' + what, u.roblox_name); res.json({ ok: 1 });
 });
 
+const PUBKEY = () => E.DISCORD_PUBLIC_KEY && crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(E.DISCORD_PUBLIC_KEY, 'hex')]), format: 'der', type: 'spki' });
+const sigOk = req => { try { const k = PUBKEY(); return !!k && crypto.verify(null, Buffer.concat([Buffer.from(String(req.headers['x-signature-timestamp'])), req.raw || Buffer.alloc(0)]), k, Buffer.from(String(req.headers['x-signature-ed25519']), 'hex')); } catch { return false; } };
+const ephem = (content, components) => ({ type: 4, data: { flags: 64, content, components: components || [], allowed_mentions: { parse: [] } } });
+const DEFER = { type: 5, data: { flags: 64 } };
+const dUser = i => (i.member && i.member.user) || i.user || {};
+const follow = (i, content, components) => fetch(`https://discord.com/api/v10/webhooks/${i.application_id}/${i.token}/messages/@original`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content, components: components || [], allowed_mentions: { parse: [] } }) }).catch(() => {});
+const fields = i => { const v = {}; (i.data.components || []).forEach(r => r.components.forEach(c => { v[c.custom_id] = c.value; })); return v; };
+const adminNick = n => (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(String(n).toLowerCase());
+const mkProtocol = () => { const day = new Date().toISOString().slice(0, 10).replace(/-/g, ''); return `EB-${day}-${String(one('SELECT COUNT(*) n FROM tickets WHERE protocol LIKE ?', `EB-${day}-%`).n + 1).padStart(4, '0')}`; };
+async function linkFromDiscord(c, U) {
+  const byRb = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id), byDc = one('SELECT * FROM users WHERE discord_id=?', U.id);
+  if (byRb && byRb.discord_id && byRb.discord_id !== U.id) { vlog(byRb, 'duplicada', 'Outro Discord tentou vincular esta conta Roblox', 'sistema'); return '❌ Esta conta Roblox já está vinculada a outro Discord. Procure a equipe.'; }
+  if (byDc && byDc.roblox_id !== c.roblox_id) { vlog(byDc, 'duplicada', 'Discord já vinculado a outra conta Roblox', 'sistema'); return '❌ Seu Discord já está vinculado a outra conta Roblox. Procure a equipe.'; }
+  run('UPDATE codes SET used=1 WHERE code=?', c.code);
+  const adm = adminNick(c.roblox_name), manual = getS('verif_mode') === 'manual' && !adm; let u = byRb;
+  if (!u) { run('INSERT INTO users(roblox_id,roblox_name,discord_id,discord_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?,?,?)', c.roblox_id, c.roblox_name, U.id, U.username, manual ? 0 : 1, adm ? 1 : 0, manual ? 'pendente' : 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); }
+  else { const v = u.verified || !manual; run('UPDATE users SET discord_id=?,discord_name=?,roblox_name=?,verified=?,verif_status=? WHERE id=?', U.id, U.username, c.roblox_name, v ? 1 : 0, v ? 'aprovada' : 'pendente', u.id); u = one('SELECT * FROM users WHERE id=?', u.id); }
+  vlog(u, u.verified ? 'aprovada' : 'pendente', 'verificação pelo painel do Discord', 'sistema'); log(c.roblox_name, 'verificacao_discord', U.username || U.id);
+  if (!u.verified) return '⏳ Conta confirmada! Aguarde a aprovação da equipe. Você será avisado.';
+  const r = await syncMember(u).catch(() => []); return `✅ Verificado como **${u.roblox_name}**! ${r.some(x => x.ok) ? 'Seus cargos foram atualizados.' : 'A equipe ainda não configurou os cargos deste servidor.'}`;
+}
+async function handleInter(i, res) {
+  const id = String(i.data?.custom_id || ''), [, ns, act, a1, a2] = id.split(':'), U = dUser(i), su = one('SELECT * FROM users WHERE discord_id=?', U.id);
+  if (id === 'eb:t:open') { if (!su || !su.verified) return res.json(ephem('Verifique sua conta primeiro no painel de verificação.')); return res.json(ephem('Escolha a categoria do atendimento:', [{ type: 1, components: [{ type: 3, custom_id: 'eb:t:cat', placeholder: 'Categoria', options: CATS.map((c, n) => ({ label: c.slice(0, 100), value: String(n) })) }] }])); }
+  if (id === 'eb:t:cat') return res.json({ type: 9, data: { custom_id: 'eb:t:new:' + (+i.data.values[0] || 0), title: 'Abrir atendimento', components: [{ type: 1, components: [{ type: 4, custom_id: 'desc', style: 2, label: 'Descreva o problema', min_length: 10, max_length: 1000, required: true }] }, { type: 1, components: [{ type: 4, custom_id: 'nick', style: 1, label: 'Nick envolvido (opcional)', required: false, max_length: 40 }] }] } });
+  if (ns === 't' && act === 'new') {
+    if (!su || !su.verified) return res.json(ephem('Verifique sua conta primeiro.'));
+    const p = one("SELECT * FROM panels WHERE guild_id=? AND kind='tickets'", i.guild_id); if (!p) return res.json(ephem('O painel de atendimento não está configurado.'));
+    if (limited('tkd' + su.id, 5, 36e5)) return res.json(ephem('Limite de atendimentos por hora atingido.'));
+    const v = fields(i), desc = String(v.desc || '').trim(), cat = CATS[+a1] || CATS[0]; if (desc.length < 10) return res.json(ephem('Descreva melhor o problema.'));
+    res.json(DEFER); const now = Date.now(), protocol = mkProtocol();
+    const r = run('INSERT INTO tickets(protocol,user_id,nick,subject_nick,category,description,created,updated,lum,u_read,guild_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)', protocol, su.id, su.roblox_name, String(v.nick || '').trim().slice(0, 40), cat, desc, now, now, now, now, i.guild_id), tid = Number(r.lastInsertRowid);
+    run('INSERT INTO ticket_msgs(ticket_id,author_id,author,staff,text,at) VALUES(?,?,?,0,?,?)', tid, su.id, su.roblox_name, desc, now); log(su.roblox_name, 'ticket_aberto', protocol + ' (Discord)');
+    try {
+      const th = await dapi('POST', `/channels/${p.channel_id}/threads`, { name: `${protocol}-${su.roblox_name}`.slice(0, 90), type: 12, invitable: false, auto_archive_duration: 10080 });
+      await dapi('PUT', `/channels/${th.id}/thread-members/${U.id}`);
+      await dapi('POST', `/channels/${th.id}/messages`, { content: `${p.staff_role ? `<@&${p.staff_role}> ` : ''}<@${U.id}> Atendimento **${protocol}** — ${cat}\n${desc}`.slice(0, 1900), allowed_mentions: { roles: p.staff_role ? [p.staff_role] : [], users: [U.id] }, components: [{ type: 1, components: [{ type: 2, style: 1, label: 'Assumir', custom_id: 'eb:t:claim:' + tid }, { type: 2, style: 4, label: 'Encerrar', custom_id: 'eb:t:close:' + tid }] }] });
+      run('UPDATE tickets SET thread_id=? WHERE id=?', th.id, tid); notify(`🎫 Novo atendimento **${protocol}** (${cat}) de **${su.roblox_name}** — <#${th.id}>`);
+      return follow(i, `✅ Atendimento **${protocol}** criado: <#${th.id}>`);
+    } catch (e) { return follow(i, `Atendimento **${protocol}** registrado, mas não consegui criar o tópico no Discord (${String(e.message).slice(0, 80)}). A equipe verá pelo site.`); }
+  }
+  if (ns === 't' && act === 'claim') { const t = tk(a1); if (!t || !su || !hasPerm(su, 'tickets')) return res.json(ephem('Apenas atendentes podem assumir.')); if (t.assignee && t.assignee !== su.id && !hasPerm(su, 'tickets_admin')) return res.json(ephem('Já atribuído a outra pessoa.')); run('UPDATE tickets SET assignee=?,updated=? WHERE id=?', su.id, Date.now(), t.id); sys(t, `Assumido por ${su.roblox_name} (Discord).`); log(su.roblox_name, 'ticket_atribuido', t.protocol); return res.json({ type: 4, data: { content: `✅ **${su.roblox_name}** assumiu o atendimento.`, allowed_mentions: { parse: [] } } }); }
+  if (ns === 't' && act === 'close') {
+    const t = tk(a1); if (!t || !su || (t.user_id !== su.id && !hasPerm(su, 'tickets'))) return res.json(ephem('Sem permissão.')); if (t.status === 'fechado') return res.json(ephem('Já encerrado.'));
+    run("UPDATE tickets SET status='fechado',closed=?,updated=? WHERE id=?", Date.now(), Date.now(), t.id); sys(t, `Encerrado por ${su.roblox_name} (Discord).`); log(su.roblox_name, 'ticket_encerrado', t.protocol); const ow = one('SELECT discord_id FROM users WHERE id=?', t.user_id);
+    return res.json({ type: 4, data: { content: `🔒 Atendimento **${t.protocol}** encerrado.${ow?.discord_id ? ` <@${ow.discord_id}>, avalie:` : ''}`, allowed_mentions: { users: ow?.discord_id ? [ow.discord_id] : [] }, components: [{ type: 1, components: [1, 2, 3, 4, 5].map(n => ({ type: 2, style: 2, label: n + '★', custom_id: `eb:t:rate:${t.id}:${n}` })) }] } });
+  }
+  if (ns === 't' && act === 'rate') { const t = tk(a1), n = +a2; if (!t || !su || t.user_id !== su.id || t.status !== 'fechado' || t.rating || !(n >= 1 && n <= 5)) return res.json(ephem('Avaliação indisponível.')); run('UPDATE tickets SET rating=? WHERE id=?', n, t.id); log(su.roblox_name, 'ticket_avaliado', `${t.protocol} ${n}★`); res.json({ type: 7, data: { content: `Obrigado pela avaliação de ${n}★!`, components: [] } }); if (t.thread_id) dapi('PATCH', `/channels/${t.thread_id}`, { archived: true, locked: true }).catch(() => {}); return; }
+  if (id === 'eb:v:start') return res.json({ type: 9, data: { custom_id: 'eb:v:nick', title: 'Verificação', components: [{ type: 1, components: [{ type: 4, custom_id: 'nick', style: 1, label: 'Seu nick do Roblox', required: true, max_length: 40 }] }] } });
+  if (id === 'eb:v:nick') {
+    if (limited('vd' + U.id, 8, 36e5)) return res.json(ephem('Muitas tentativas. Aguarde um pouco.')); res.json(DEFER);
+    try { const r = await robloxByName(String(fields(i).nick || '').trim()); if (!r) return follow(i, '❌ Conta Roblox não encontrada.'); const code = 'EBYUNO-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+      run('INSERT INTO codes(code,user_id,roblox_id,roblox_name,expires,discord_id) VALUES(?,?,?,?,?,?)', code, 0, r.id, r.name, Date.now() + 15 * 6e4, U.id);
+      return follow(i, `Conta **${r.name}** encontrada.\nColoque este código na **bio do seu perfil do Roblox** (vale 15 min):\n\`${code}\`\nDepois clique em verificar.`, [{ type: 1, components: [{ type: 2, style: 3, label: 'Já coloquei, verificar', custom_id: 'eb:v:check:' + code }] }]); }
+    catch { return follow(i, 'Falha ao consultar o Roblox. Tente novamente.'); }
+  }
+  if (ns === 'v' && act === 'check') {
+    res.json(DEFER);
+    try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND discord_id=?', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
+      if (!(await robloxBio(c.roblox_id)).includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.'); return follow(i, await linkFromDiscord(c, U)); }
+    catch { return follow(i, 'Falha ao verificar. Tente novamente.'); }
+  }
+  return res.json(ephem('Ação desconhecida.'));
+}
+app.post('/api/discord/interactions', (req, res) => {
+  if (!sigOk(req)) return res.status(401).send('assinatura inválida'); const i = req.body; if (i.type === 1) return res.json({ type: 1 });
+  handleInter(i, res).catch(e => { console.error(e); if (!res.headersSent) res.json(ephem('Algo deu errado. Tente novamente.')); });
+});
+
 // ---------- admin ----------
 const A = express.Router(); app.use('/api/admin', needAdmin, A);
 A.post('/requests/:id/decision', wrap(async (req, res) => {
@@ -574,6 +648,18 @@ A.post('/perms', (req, res) => {
   if (req.body.on) run('INSERT OR REPLACE INTO perms(user_id,module,granted_by) VALUES(?,?,?)', u.id, m, req.user.roblox_name); else run('DELETE FROM perms WHERE user_id=? AND module=?', u.id, m);
   log(req.user.roblox_name, req.body.on ? 'permissao_concedida' : 'permissao_removida', `${u.roblox_name}: ${m}`); res.json({ ok: 1 });
 });
+
+const panelMsg = p => ({ flags: 32768, allowed_mentions: { parse: [] }, components: [{ type: 17, accent_color: parseInt(String(p.color || '#ffd23f').replace('#', ''), 16) || 0xffd23f, components: [{ type: 10, content: `## ${p.title}\n${p.description}`.slice(0, 2000) }, { type: 14, divider: true, spacing: 1 }, { type: 1, components: [{ type: 2, style: p.kind === 'tickets' ? 1 : 3, label: p.button, custom_id: p.kind === 'tickets' ? 'eb:t:open' : 'eb:v:start' }] }] }] });
+A.get('/panels', (_q, res) => res.json({ panels: q('SELECT * FROM panels ORDER BY id'), publicKey: !!E.DISCORD_PUBLIC_KEY, endpoint: BASE + '/api/discord/interactions' }));
+A.post('/panels', wrap(async (req, res) => {
+  const b = req.body, err = m => res.status(400).json({ error: m }), d = x => /^\d{5,25}$/.test(String(x || '')); if (!d(b.guild) || !d(b.channel) || !['tickets', 'verify'].includes(b.kind)) return err('Escolha servidor, canal e tipo do painel.');
+  const p = { guild_id: String(b.guild), kind: b.kind, channel_id: String(b.channel), title: String(b.title || '').trim().slice(0, 100) || (b.kind === 'tickets' ? 'Central de Atendimento' : 'Verificação'), description: String(b.description || '').trim().slice(0, 1500) || (b.kind === 'tickets' ? 'Clique no botão para abrir um atendimento privado com a equipe.' : 'Clique no botão para verificar a sua conta do Roblox e liberar o servidor.'), button: String(b.button || '').trim().slice(0, 40) || (b.kind === 'tickets' ? 'Abrir atendimento' : 'Verificar'), color: /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#ffd23f', staff_role: d(b.staff_role) ? String(b.staff_role) : '' };
+  const old = one('SELECT * FROM panels WHERE guild_id=? AND kind=?', p.guild_id, p.kind); let mid = null;
+  try { if (old && old.message_id && old.channel_id === p.channel_id) { try { await dapi('PATCH', `/channels/${p.channel_id}/messages/${old.message_id}`, panelMsg(p)); mid = old.message_id; } catch { mid = null; } } if (!mid) mid = (await dapi('POST', `/channels/${p.channel_id}/messages`, panelMsg(p))).id; } catch (e) { return err(e.message); }
+  run('INSERT INTO panels(guild_id,kind,channel_id,message_id,title,description,button,color,staff_role) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(guild_id,kind) DO UPDATE SET channel_id=excluded.channel_id,message_id=excluded.message_id,title=excluded.title,description=excluded.description,button=excluded.button,color=excluded.color,staff_role=excluded.staff_role', p.guild_id, p.kind, p.channel_id, mid, p.title, p.description, p.button, p.color, p.staff_role);
+  log(req.user.roblox_name, 'painel_discord', `${p.kind} em ${p.guild_id}`); res.json({ ok: 1 });
+}));
+A.delete('/panels/:id', wrap(async (req, res) => { const p = one('SELECT * FROM panels WHERE id=?', +req.params.id); if (!p) return res.sendStatus(404); if (p.message_id) await dapi('DELETE', `/channels/${p.channel_id}/messages/${p.message_id}`).catch(() => {}); run('DELETE FROM panels WHERE id=?', p.id); log(req.user.roblox_name, 'painel_removido', p.kind); res.json({ ok: 1 }); }));
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.listen(+E.PORT || 3000, () => console.log('EB do YUNO rodando em ' + BASE));
