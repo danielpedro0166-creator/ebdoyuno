@@ -4,7 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
 try { process.loadEnvFile(path.join(__dirname, '.env')); } catch {}
-const E = process.env, BASE = E.BASE_URL || 'http://localhost:3000';
+const E = process.env; for (const k of Object.keys(E)) E[k] = String(E[k]).trim().replace(/^["'](.*)["']$/, '$1');
+const BASE = (E.BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
 const DATA_DIR = path.resolve(E.DATA_DIR || path.join(__dirname, 'data'));
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const UP = path.join(DATA_DIR, 'uploads'); fs.mkdirSync(UP, { recursive: true });
@@ -252,19 +253,31 @@ async function syncMember(U) {
   }
   return res;
 }
+const esc = x => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const page = (t, body) => `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;background:#1d0c5a;color:#fff;padding:30px;max-width:640px;margin:auto"><h2 style="color:#ffd23f">${t}</h2>${body}<p><a style="color:#ffd23f" href="/">← Voltar ao site</a></p>`;
+const REDIRECT = BASE + '/auth/callback';
+app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
 app.get('/auth/discord', (req, res) => {
   if (!req.user || !req.user.verified) return res.redirect('/');
-  const st = crypto.randomBytes(16).toString('hex'); res.setHeader('Set-Cookie', `st=${st}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600`);
-  res.redirect('https://discord.com/oauth2/authorize?' + new URLSearchParams({ client_id: E.DISCORD_CLIENT_ID || '', response_type: 'code', scope: 'identify', redirect_uri: BASE + '/auth/callback', state: st }));
+  const id = E.DISCORD_CLIENT_ID || '';
+  if (!/^\d{17,20}$/.test(id)) return res.status(500).send(page('Discord não configurado', `<p>A variável <b>DISCORD_CLIENT_ID</b> está ${id ? 'inválida (deve ter só números, de 17 a 20 dígitos)' : 'vazia ou ausente'}.</p><p>Copie o <b>Client ID</b> em Discord Developer Portal → seu aplicativo → OAuth2 e cadastre no Railway (Variables).</p>`));
+  if (!E.DISCORD_CLIENT_SECRET) return res.status(500).send(page('Discord não configurado', '<p>A variável <b>DISCORD_CLIENT_SECRET</b> está ausente. Pegue em OAuth2 → Reset Secret.</p>'));
+  const st = crypto.randomBytes(16).toString('hex'); res.setHeader('Set-Cookie', `st=${st}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600${BASE.startsWith('https') ? '; Secure' : ''}`);
+  res.redirect('https://discord.com/oauth2/authorize?' + new URLSearchParams({ client_id: id, response_type: 'code', scope: 'identify', redirect_uri: REDIRECT, state: st }));
 });
-app.get('/auth/callback', wrap(async (req, res) => {
-  if (!req.user || !req.query.code || req.query.state !== cookies(req).st) return res.status(400).send('Sessão ou estado inválido. Volte ao site e tente de novo.');
-  const tk = await jget('https://discord.com/api/oauth2/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: E.DISCORD_CLIENT_ID, client_secret: E.DISCORD_CLIENT_SECRET, grant_type: 'authorization_code', code: req.query.code, redirect_uri: BASE + '/auth/callback' }) });
-  const d = await jget('https://discord.com/api/users/@me', { headers: { Authorization: 'Bearer ' + tk.access_token } });
-  if (one('SELECT 1 FROM users WHERE discord_id=? AND id<>?', d.id, req.user.id)) return res.status(409).send('Este Discord já está vinculado a outra conta.');
-  run('UPDATE users SET discord_id=?,discord_name=? WHERE id=?', d.id, d.username, req.user.id);
-  await syncMember({ ...req.user, discord_id: d.id }).catch(() => {}); log(req.user.roblox_name, 'discord_vinculado', d.username); res.redirect('/');
-}));
+app.get('/auth/callback', async (req, res) => {
+  try {
+    if (req.query.error) return res.status(400).send(page('Login cancelado', `<p>${esc(req.query.error_description || req.query.error)}</p>`));
+    if (!req.user || !req.query.code || req.query.state !== cookies(req).st) return res.status(400).send(page('Sessão expirada', '<p>Volte ao site, confirme que está logado com o Roblox e clique em <b>Vincular Discord</b> de novo. Faça o login inteiro no mesmo endereço do site.</p>'));
+    const r = await fetch('https://discord.com/api/oauth2/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: E.DISCORD_CLIENT_ID, client_secret: E.DISCORD_CLIENT_SECRET, grant_type: 'authorization_code', code: req.query.code, redirect_uri: REDIRECT }) });
+    const tk = await r.json();
+    if (!r.ok) return res.status(400).send(page('O Discord recusou o login', `<p><b>${esc(tk.error || r.status)}</b> ${esc(tk.error_description || '')}</p><p>Confira o <b>DISCORD_CLIENT_SECRET</b> e se o Redirect cadastrado no Discord é exatamente:</p><p><code>${esc(REDIRECT)}</code></p>`));
+    const d = await jget('https://discord.com/api/users/@me', { headers: { Authorization: 'Bearer ' + tk.access_token } });
+    if (one('SELECT 1 FROM users WHERE discord_id=? AND id<>?', d.id, req.user.id)) return res.status(409).send(page('Discord já vinculado', '<p>Este Discord já está vinculado a outra conta do site.</p>'));
+    run('UPDATE users SET discord_id=?,discord_name=? WHERE id=?', d.id, d.username, req.user.id);
+    await syncMember({ ...req.user, discord_id: d.id }).catch(() => {}); log(req.user.roblox_name, 'discord_vinculado', d.username); res.redirect('/');
+  } catch (e) { res.status(500).send(page('Erro ao vincular o Discord', `<p>${esc(e.message)}</p>`)); }
+});
 app.post('/api/discord/sync', needVerified, wrap(async (req, res) => { if (!req.user.discord_id) return res.status(400).json({ error: 'Vincule seu Discord primeiro.' }); res.json({ results: await syncMember(req.user) }); }));
 
 // ---------- admin ----------
