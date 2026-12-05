@@ -1,17 +1,21 @@
-# EB do YUNO — Sistema de Patentes
-Requisitos: Node 22.5+. `npm install`, configure as variáveis necessárias em `.env` e rode `npm start`.
-Discord: crie um app (OAuth2 redirect: BASE_URL/auth/callback) e um bot com permissão de enviar mensagens no canal de logs.
-Emojis do Discord: `npm run upload:emojis` envia/atualiza os GIFs de `public/emojis` na aplicação e salva os IDs em `data/discord-emojis.json`; reinicie o servidor depois do envio para usar os emojis nas mensagens do bot.
-Roblox: ROBLOX_API_KEY (Open Cloud, permissão de escrita em membros do grupo, dono = o grupo/conta com cargo acima das patentes entregues).
-Primeiro acesso: coloque seu ID Discord em ADMIN_DISCORD_IDS, entre, verifique-se e abra o Painel Admin.
+# EB do YUNO — Site de patentes
 
-## Hospedagem permanente no Railway
+## Rodar no VS Code
+1. Node 22.5 ou mais novo.
+2. Terminal na pasta eb-yuno: `npm.cmd install` e depois `npm.cmd start` (Windows PowerShell).
+3. Copie `.env.example` para `.env` e preencha (veja abaixo). Abra http://localhost:3000
 
-O arquivo `railway.json` configura o build e o comando de inicialização. Para publicar:
+## Prévia sem login (dados de exemplo)
+- Abra `public/index.html` direto no navegador (duplo clique) ou acesse `/?previa` no site.
+- Mostra todas as telas com dados fictícios. Nada é salvo e nenhum acesso real é liberado.
 
-1. Envie o projeto para um repositório GitHub privado e conecte-o a um novo projeto no Railway.
-2. No serviço, crie um Volume e monte-o em `/data`. Configure a variável `DATA_DIR=/data`.
-3. Configure no Railway as variáveis necessárias do `.env` (nunca envie o `.env` ao GitHub).
-4. Gere um domínio público nas configurações de rede do serviço. O domínio Railway é estável; o endereço temporário `trycloudflare.com` não pode ser reaproveitado.
+## Variáveis (.env no computador, Variables no Railway)
+BASE_URL, DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, DISCORD_BOT_TOKEN, DISCORD_LOG_CHANNEL_ID,
+ADMIN_ROBLOX_NAMES, OWNER_ROBLOX_ID (ID numérico do dono, libera a tag Criador do site),
+MAIN_GROUP_ID, DIVISION_NAME, DIVISION_GROUP_ID, ROBLOX_API_KEY.
+No Railway não defina PORT. Monte um Volume em /app/data (banco e comprovantes).
 
-O banco SQLite, os uploads e o mapa de emojis são salvos em `DATA_DIR`, que deve apontar para o Volume para que persistam entre implantações e reinícios. O volume novo começa vazio; para manter os dados atuais, copie `data/eb.db`, `data/uploads/` e, se existir, `data/discord-emojis.json` para `/data` antes de colocar o serviço em uso. Faça essa cópia com o serviço parado.
+## Pastas
+- server.js, package.json: servidor
+- public/: index.html, banner.png, ícones, manifest.webmanifest, sw.js e emojis/ (20 GIFs eb_*.gif)
+- data/: criada sozinha (banco eb.db e comprovantes) — não apague

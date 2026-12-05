@@ -1,0 +1,22 @@
+{
+  "name": "EB do YUNO",
+  "short_name": "EB YUNO",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#1d0c5a",
+  "theme_color": "#2b1480",
+  "icons": [
+    {
+      "src": "/emojis/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/emojis/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
