@@ -166,7 +166,9 @@ async function startDiscordGateway() {
                 headersSent: false,
                 json(payload) {
                   gatewayRes.headersSent = true;
-                  dapi('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, payload).catch(e => console.error('Resposta Discord falhou:', e.message));
+                  dapi('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, payload)
+                    .then(() => console.log(`Interação ${interaction.id} respondida pelo gateway`))
+                    .catch(e => console.error('Resposta Discord falhou:', e.message));
                   return gatewayRes;
                 },
                 status() { return gatewayRes; },
@@ -411,7 +413,7 @@ async function syncMember(U) {
 const esc = x => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const page = (t, body) => `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;background:#1d0c5a;color:#fff;padding:30px;max-width:640px;margin:auto"><h2 style="color:#ffd23f">${t}</h2>${body}<p><a style="color:#ffd23f" href="/">← Voltar ao site</a></p>`;
 const REDIRECT = BASE + '/auth/callback';
-app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
+app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, publicKeySet: !!E.DISCORD_PUBLIC_KEY, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
 app.get('/auth/discord', (req, res) => {
   if (!req.user || !req.user.verified) return res.redirect('/');
   const id = E.DISCORD_CLIENT_ID || '';
