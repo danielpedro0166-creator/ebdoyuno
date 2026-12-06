@@ -5,6 +5,7 @@ const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
 try { process.loadEnvFile(path.join(__dirname, '.env')); } catch {}
 const E = process.env; for (const k of Object.keys(E)) E[k] = String(E[k]).trim().replace(/^["'](.*)["']$/, '$1');
+E.DISCORD_PUBLIC_KEY ||= '61894c774478beecb32222160105183fac3685142a110b2669e5cb867591bb34';
 const BASE = (E.BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
 const UP = path.join(__dirname, 'data', 'uploads'); fs.mkdirSync(UP, { recursive: true });
 const db = new DatabaseSync(path.join(__dirname, 'data', 'eb.db'));
