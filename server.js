@@ -122,7 +122,7 @@ async function startDiscordGateway() {
           op: 2,
           d: {
             token: E.DISCORD_BOT_TOKEN,
-            intents: 512,
+            intents: 1 | 512 | 1024,
             properties: { os: 'linux', browser: 'eb-yuno', device: 'eb-yuno' },
             presence: {
               status: 'online',
@@ -159,6 +159,20 @@ async function startDiscordGateway() {
                   }
                 }
               }
+            } else if (packet.t === 'INTERACTION_CREATE') {
+              const interaction = packet.d;
+              if (!interaction?.id || !interaction?.token) return;
+              const gatewayRes = {
+                headersSent: false,
+                json(payload) {
+                  gatewayRes.headersSent = true;
+                  dapi('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, payload).catch(e => console.error('Resposta Discord falhou:', e.message));
+                  return gatewayRes;
+                },
+                status() { return gatewayRes; },
+                send() { return gatewayRes; }
+              };
+              handleInter(interaction, gatewayRes).catch(e => console.error('Interação Discord falhou:', e.message));
             }
           }
         }
