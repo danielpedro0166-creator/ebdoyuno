@@ -91,6 +91,70 @@ async function discord(method, p, body) {
   if (!E.DISCORD_BOT_TOKEN) return null;
   try { const r = await fetch('https://discord.com/api/v10' + p, { method, headers: { Authorization: 'Bot ' + E.DISCORD_BOT_TOKEN, 'content-type': 'application/json' }, body: body && JSON.stringify(body) }); return r.ok ? r.json() : null; } catch { return null; }
 }
+let discordGatewayReady = false;
+let discordGatewayReconnectTimer = null;
+let discordGatewaySocket = null;
+
+async function startDiscordGateway() {
+  if (!E.DISCORD_BOT_TOKEN) return;
+  if (discordGatewayReconnectTimer) clearTimeout(discordGatewayReconnectTimer);
+  try {
+    const gateway = await fetch('https://discord.com/api/v10/gateway/bot', {
+      headers: { Authorization: 'Bot ' + E.DISCORD_BOT_TOKEN }
+    });
+    if (!gateway.ok) throw new Error('Falha ao obter gateway do Discord');
+    const data = await gateway.json();
+    const ws = new WebSocket(`${data.url}/?v=10&encoding=json`);
+    discordGatewaySocket = ws;
+    let heartbeat = null;
+    let sequence = null;
+
+    ws.onmessage = event => {
+      const packet = JSON.parse(event.data);
+      if (typeof packet.s === 'number') sequence = packet.s;
+      const op = packet.op;
+      if (op === 10) {
+        if (heartbeat) clearInterval(heartbeat);
+        const sendHeartbeat = () => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ op: 1, d: sequence }));
+        heartbeat = setInterval(sendHeartbeat, packet.d.heartbeat_interval);
+        sendHeartbeat();
+        ws.send(JSON.stringify({
+          op: 2,
+          d: {
+            token: E.DISCORD_BOT_TOKEN,
+            intents: 512,
+            properties: { os: 'linux', browser: 'eb-yuno', device: 'eb-yuno' },
+            presence: {
+              status: 'online',
+              afk: false,
+              since: null,
+              activities: [{ name: 'EB do YUNO', type: 0 }]
+            }
+          }
+        }));
+      } else if (op === 7 || op === 9) {
+        ws.close();
+      } else if (packet.t === 'READY') {
+        discordGatewayReady = true;
+        console.log('Bot do Discord conectado como ' + packet.d.user.username);
+      }
+    };
+
+    ws.onerror = () => {
+      discordGatewayReady = false;
+    };
+
+    ws.onclose = () => {
+      discordGatewayReady = false;
+      if (heartbeat) clearInterval(heartbeat);
+      if (discordGatewaySocket === ws) discordGatewaySocket = null;
+      discordGatewayReconnectTimer = setTimeout(() => startDiscordGateway().catch(() => {}), 10000);
+    };
+  } catch {
+    discordGatewayReady = false;
+    discordGatewayReconnectTimer = setTimeout(() => startDiscordGateway().catch(() => {}), 15000);
+  }
+}
 const say = (ch, c) => ch && discord('POST', `/channels/${ch}/messages`, { content: c, allowed_mentions: { parse: [] } });
 const notify = c => say(getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID, c);
 async function syncRanks(cid) {
@@ -614,7 +678,7 @@ A.post('/codes', (req, res) => {
 A.get('/codes', (_q, res) => res.json(q('SELECT * FROM rcodes ORDER BY created_at DESC LIMIT 100')));
 A.post('/codes/:code/off', (req, res) => { run('UPDATE rcodes SET active=0 WHERE code=?', req.params.code); res.json({ ok: 1 }); });
 
-A.get('/bot', wrap(async (_q, res) => { const me = E.DISCORD_BOT_TOKEN ? await discord('GET', '/users/@me') : null; res.json({ hasToken: !!E.DISCORD_BOT_TOKEN, botName: me?.username || null, log: getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID || '', announce: getS('announce_channel') || '', store: getS('store_open') === '1' }); }));
+A.get('/bot', wrap(async (_q, res) => { const me = E.DISCORD_BOT_TOKEN ? await discord('GET', '/users/@me') : null; res.json({ hasToken: !!E.DISCORD_BOT_TOKEN, botOnline: discordGatewayReady, botName: me?.username || null, log: getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID || '', announce: getS('announce_channel') || '', store: getS('store_open') === '1' }); }));
 A.post('/bot', (req, res) => { const b = req.body; [['log_channel', 'log'], ['announce_channel', 'announce']].forEach(([k, f]) => /^\d{0,25}$/.test(String(b[f] || '')) && setS(k, b[f] || '')); if ('store' in b) setS('store_open', b.store ? '1' : '0'); log(req.user.roblox_name, 'config_bot', 'canais/loja'); res.json({ ok: 1 }); });
 A.post('/bot/test', wrap(async (_q, res) => {
   const ch = getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID; if (!E.DISCORD_BOT_TOKEN || !ch) return res.status(400).json({ error: 'Defina DISCORD_BOT_TOKEN no .env e o ID do canal de logs.' });
@@ -711,4 +775,7 @@ setInterval(() => tickPanels().catch(() => {}), 60000); setTimeout(() => tickPan
 A.delete('/panels/:id', wrap(async (req, res) => { const p = one('SELECT * FROM panels WHERE id=?', +req.params.id); if (!p) return res.sendStatus(404); if (p.message_id) await dapi('DELETE', `/channels/${p.channel_id}/messages/${p.message_id}`).catch(() => {}); run('DELETE FROM panel_cats WHERE panel_id=?', p.id); run('DELETE FROM panels WHERE id=?', p.id); log(req.user.roblox_name, 'painel_removido', p.kind); res.json({ ok: 1 }); }));
 
 app.use(express.static(path.join(__dirname, 'public')));
-app.listen(+E.PORT || 3000, () => console.log('EB do YUNO rodando em ' + BASE));
+app.listen(+E.PORT || 3000, () => {
+  console.log('EB do YUNO rodando em ' + BASE);
+  startDiscordGateway().catch(() => {});
+});
