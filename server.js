@@ -137,6 +137,31 @@ async function startDiscordGateway() {
       } else if (packet.t === 'READY') {
         discordGatewayReady = true;
         console.log('Bot do Discord conectado como ' + packet.d.user.username);
+      } else if (packet.t === 'MESSAGE_CREATE') {
+        const message = packet.d;
+        if (!message.author?.bot && message.channel_id) {
+          const ticket = one('SELECT * FROM tickets WHERE thread_id=? AND status<>?', message.channel_id, 'fechado');
+          if (ticket) {
+            const linked = one('SELECT * FROM users WHERE discord_id=?', message.author.id);
+            if (linked) {
+              const staff = linked.id !== ticket.user_id && (hasPerm(linked, 'tickets') || hasPerm(linked, 'tickets_admin'));
+              const text = String(message.content || '').trim().slice(0, 2000);
+              if (text) {
+                const now = Date.now();
+                const existing = one('SELECT id FROM ticket_msgs WHERE ticket_id=? AND author_id=? AND text=? AND at>?', ticket.id, linked.id, text, now - 60000);
+                if (!existing) {
+                  run('INSERT INTO ticket_msgs(ticket_id,author_id,author,staff,text,at) VALUES(?,?,?,?,?,?)', ticket.id, linked.id, linked.roblox_name, staff ? 1 : 0, text, now);
+                  if (staff) {
+                    run("UPDATE tickets SET status='pendente',lsm=?,updated=?,first_reply=COALESCE(first_reply,?),assignee=COALESCE(assignee,?) WHERE id=?", now, now, now, linked.id, ticket.id);
+                    notifyUser(ticket.user_id, `Nova resposta no atendimento ${ticket.protocol}.`);
+                  } else {
+                    run("UPDATE tickets SET status='aberto',lum=?,updated=? WHERE id=?", now, now, ticket.id);
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     };
 
@@ -469,6 +494,10 @@ app.post('/api/tickets/:id/msg', needVerified, (req, res) => {
   const staff = t.user_id !== req.user.id, now = Date.now(); run('INSERT INTO ticket_msgs(ticket_id,author_id,author,staff,text,file,at) VALUES(?,?,?,?,?,?,?)', t.id, req.user.id, req.user.roblox_name, staff ? 1 : 0, text, file, now);
   if (staff) { run("UPDATE tickets SET status='pendente',lsm=?,updated=?,first_reply=COALESCE(first_reply,?),assignee=COALESCE(assignee,?) WHERE id=?", now, now, now, req.user.id, t.id); notifyUser(t.user_id, `Nova resposta no atendimento ${t.protocol}.`); }
   else run("UPDATE tickets SET status='aberto',lum=?,updated=? WHERE id=?", now, now, t.id); res.json({ ok: 1 });
+  if (t.thread_id && text) dapi('POST', `/channels/${t.thread_id}/messages`, {
+    content: `**${req.user.roblox_name}${staff ? ' (Equipe)' : ''}:** ${text}`.slice(0, 1900),
+    allowed_mentions: { parse: [] }
+  }).catch(() => {});
 });
 app.post('/api/tickets/:id/assign', needPerm('tickets'), (req, res) => {
   const t = tk(req.params.id), err = (m, c = 400) => res.status(c).json({ error: m }); if (!t) return res.sendStatus(404); const uid = +req.body.user_id || req.user.id;
