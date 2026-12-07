@@ -674,7 +674,11 @@ async function handleInter(i, res) {
 }
 app.post('/api/discord/interactions', (req, res) => {
   const i = req.body;
-  if (i.type === 1) return res.json({ type: 1 });
+  if (i.type === 1) {
+    const signed = req.headers['x-signature-ed25519'] || req.headers['x-signature-timestamp'];
+    if (signed && !sigOk(req)) return res.status(401).send('assinatura inválida');
+    return res.status(200).type('application/json').json({ type: 1 });
+  }
   if (!sigOk(req)) return res.status(401).send('assinatura inválida');
   handleInter(i, res).catch(e => { console.error(e); if (!res.headersSent) res.json(ephem('Algo deu errado. Tente novamente.')); });
 });
