@@ -585,8 +585,18 @@ const cleanSched = x => { if (!x || typeof x !== 'object') return null; const o 
 const ensureCats = p => { if (!one('SELECT 1 FROM panel_cats WHERE panel_id=?', p.id)) CATS.forEach((c, n) => run('INSERT INTO panel_cats(panel_id,label,staff_role,position) VALUES(?,?,?,?)', p.id, c, p.staff_role || '', n)); };
 const panelOf = (i, pid) => pid ? one("SELECT * FROM panels WHERE id=? AND guild_id=? AND kind='tickets'", +pid, i.guild_id) : one("SELECT * FROM panels WHERE guild_id=? AND kind='tickets'", i.guild_id);
 const isStaff = (su, i, t) => !!su && (hasPerm(su, 'tickets') || (!!t.staff_role && ((i.member && i.member.roles) || []).includes(t.staff_role)));
-const PUBKEY = () => E.DISCORD_PUBLIC_KEY && crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(E.DISCORD_PUBLIC_KEY, 'hex')]), format: 'der', type: 'spki' });
-const sigOk = req => { try { const k = PUBKEY(); return !!k && crypto.verify(null, Buffer.concat([Buffer.from(String(req.headers['x-signature-timestamp'])), req.raw || Buffer.alloc(0)]), k, Buffer.from(String(req.headers['x-signature-ed25519']), 'hex')); } catch { return false; } };
+const PUBKEY = () => {
+  const hex = String(E.DISCORD_PUBLIC_KEY || '').trim();
+  if (!/^[0-9a-f]{64}$/i.test(hex)) return null;
+  try { return crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(hex, 'hex')]), format: 'der', type: 'spki' }); } catch { return null; }
+};
+const sigOk = req => {
+  try {
+    const k = PUBKEY(), timestamp = String(req.headers['x-signature-timestamp'] || ''), signature = String(req.headers['x-signature-ed25519'] || '');
+    if (!k || !timestamp || !/^[0-9a-f]{128}$/i.test(signature)) return false;
+    return crypto.verify(null, Buffer.concat([Buffer.from(timestamp), req.raw || Buffer.alloc(0)]), k, Buffer.from(signature, 'hex'));
+  } catch { return false; }
+};
 const ephem = (content, components) => ({ type: 4, data: { flags: 64, content, components: components || [], allowed_mentions: { parse: [] } } });
 const DEFER = { type: 5, data: { flags: 64 } };
 const dUser = i => (i.member && i.member.user) || i.user || {};
