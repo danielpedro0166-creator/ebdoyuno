@@ -17,5 +17,5 @@ No Railway não defina PORT. Monte um Volume em /app/data (banco e comprovantes)
 
 ## Pastas
 - server.js, package.json: servidor
-- public/: index.html, banner.png, ícones, manifest.webmanifest, sw.js e emojis/ (20 GIFs eb_*.gif)
+- public/: index.html, banner.png, ícones, manifest.webmanifest, sw.js e (os ícones são gerados dentro do index.html; não há arquivos de emoji)
 - data/: criada sozinha (banco eb.db e comprovantes) — não apague

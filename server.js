@@ -5,7 +5,6 @@ const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
 try { process.loadEnvFile(path.join(__dirname, '.env')); } catch {}
 const E = process.env; for (const k of Object.keys(E)) E[k] = String(E[k]).trim().replace(/^["'](.*)["']$/, '$1');
-E.DISCORD_PUBLIC_KEY ||= '61894c774478beecb32222160105183fac3685142a110b2669e5cb867591bb34';
 const BASE = (E.BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
 const UP = path.join(__dirname, 'data', 'uploads'); fs.mkdirSync(UP, { recursive: true });
 const db = new DatabaseSync(path.join(__dirname, 'data', 'eb.db'));
@@ -72,6 +71,9 @@ run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.2.0',
 run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.3.0', '05/12/2026', JSON.stringify({
   novidades: ['Painel de atendimento do Discord reformulado: banner, descrição, nota, horários de atendimento com indicador Aberto agora / Fechado agora, botões Abrir ticket, Dúvidas e Termos', 'Menu de tipos de suporte com emoji e descrição; cada categoria tem seu cargo da equipe, canal próprio e opção de exigir provas', 'Horários configuráveis (America/Sao_Paulo), com bloqueio opcional fora do expediente e atualização automática do indicador', 'Editor completo do painel no site, com envio de banner e escolha dos emojis do aplicativo'],
   melhorias: ['Atendentes podem assumir e encerrar pelo cargo da categoria no Discord'], correcoes: [], modulos: ['Painéis do Discord'] }));
+run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.4.0', '06/12/2026', JSON.stringify({
+  novidades: ['Bot online no Discord apenas pelo site (presença mantida pelo servidor do site, sem outro serviço)', 'Ícones exclusivos gerados dentro do próprio site, um diferente para cada função', 'Botão para enviar os ícones EB ao Discord como emojis do aplicativo, sem arquivos'],
+  melhorias: ['Site e área admin ajustados para celular (sem rolagem lateral), menu lateral e barra inferior', 'Painel do bot mostra o estado da presença online'], correcoes: ['Menu lateral do celular não deixa mais uma borda aparecendo quando fechado'], modulos: ['Presença do bot', 'Ícones do site'] }));
 const MODS = ['tickets', 'tickets_admin', 'verificacao'];
 const hasPerm = (u, m) => !!u && (!!u.is_admin || isOwner(u) || !!one('SELECT 1 FROM perms WHERE user_id=? AND module=?', u.id, m));
 const needPerm = m => (req, res, next) => needVerified(req, res, () => hasPerm(req.user, m) ? next() : res.status(403).json({ error: 'Sem permissão para este módulo.' }));
@@ -91,111 +93,6 @@ const robloxRole = async (uid, gid) => { const d = (await jget(`https://groups.r
 async function discord(method, p, body) {
   if (!E.DISCORD_BOT_TOKEN) return null;
   try { const r = await fetch('https://discord.com/api/v10' + p, { method, headers: { Authorization: 'Bot ' + E.DISCORD_BOT_TOKEN, 'content-type': 'application/json' }, body: body && JSON.stringify(body) }); return r.ok ? r.json() : null; } catch { return null; }
-}
-let discordGatewayReady = false;
-let discordGatewayReconnectTimer = null;
-let discordGatewaySocket = null;
-
-async function startDiscordGateway() {
-  if (!E.DISCORD_BOT_TOKEN) return;
-  if (discordGatewayReconnectTimer) clearTimeout(discordGatewayReconnectTimer);
-  try {
-    const gateway = await fetch('https://discord.com/api/v10/gateway/bot', {
-      headers: { Authorization: 'Bot ' + E.DISCORD_BOT_TOKEN }
-    });
-    if (!gateway.ok) throw new Error('Falha ao obter gateway do Discord');
-    const data = await gateway.json();
-    const ws = new WebSocket(`${data.url}/?v=10&encoding=json`);
-    discordGatewaySocket = ws;
-    let heartbeat = null;
-    let sequence = null;
-
-    ws.onmessage = event => {
-      const packet = JSON.parse(event.data);
-      if (typeof packet.s === 'number') sequence = packet.s;
-      const op = packet.op;
-      if (op === 10) {
-        if (heartbeat) clearInterval(heartbeat);
-        const sendHeartbeat = () => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ op: 1, d: sequence }));
-        heartbeat = setInterval(sendHeartbeat, packet.d.heartbeat_interval);
-        sendHeartbeat();
-        ws.send(JSON.stringify({
-          op: 2,
-          d: {
-            token: E.DISCORD_BOT_TOKEN,
-            intents: 1 | 512 | 1024,
-            properties: { os: 'linux', browser: 'eb-yuno', device: 'eb-yuno' },
-            presence: {
-              status: 'online',
-              afk: false,
-              since: null,
-              activities: [{ name: 'EB do YUNO', type: 0 }]
-            }
-          }
-        }));
-      } else if (op === 7 || op === 9) {
-        ws.close();
-      } else if (packet.t === 'READY') {
-        discordGatewayReady = true;
-        console.log('Bot do Discord conectado como ' + packet.d.user.username);
-      } else if (packet.t === 'MESSAGE_CREATE') {
-        const message = packet.d;
-        if (!message.author?.bot && message.channel_id) {
-          const ticket = one('SELECT * FROM tickets WHERE thread_id=? AND status<>?', message.channel_id, 'fechado');
-          if (ticket) {
-            const linked = one('SELECT * FROM users WHERE discord_id=?', message.author.id);
-            if (linked) {
-              const staff = linked.id !== ticket.user_id && (hasPerm(linked, 'tickets') || hasPerm(linked, 'tickets_admin'));
-              const text = String(message.content || '').trim().slice(0, 2000);
-              if (text) {
-                const now = Date.now();
-                const existing = one('SELECT id FROM ticket_msgs WHERE ticket_id=? AND author_id=? AND text=? AND at>?', ticket.id, linked.id, text, now - 60000);
-                if (!existing) {
-                  run('INSERT INTO ticket_msgs(ticket_id,author_id,author,staff,text,at) VALUES(?,?,?,?,?,?)', ticket.id, linked.id, linked.roblox_name, staff ? 1 : 0, text, now);
-                  if (staff) {
-                    run("UPDATE tickets SET status='pendente',lsm=?,updated=?,first_reply=COALESCE(first_reply,?),assignee=COALESCE(assignee,?) WHERE id=?", now, now, now, linked.id, ticket.id);
-                    notifyUser(ticket.user_id, `Nova resposta no atendimento ${ticket.protocol}.`);
-                  } else {
-                    run("UPDATE tickets SET status='aberto',lum=?,updated=? WHERE id=?", now, now, ticket.id);
-                  }
-                }
-              }
-            } else if (packet.t === 'INTERACTION_CREATE') {
-              const interaction = packet.d;
-              if (!interaction?.id || !interaction?.token) return;
-              const gatewayRes = {
-                headersSent: false,
-                json(payload) {
-                  gatewayRes.headersSent = true;
-                  dapi('POST', `/interactions/${interaction.id}/${interaction.token}/callback`, payload)
-                    .then(() => console.log(`Interação ${interaction.id} respondida pelo gateway`))
-                    .catch(e => console.error('Resposta Discord falhou:', e.message));
-                  return gatewayRes;
-                },
-                status() { return gatewayRes; },
-                send() { return gatewayRes; }
-              };
-              handleInter(interaction, gatewayRes).catch(e => console.error('Interação Discord falhou:', e.message));
-            }
-          }
-        }
-      }
-    };
-
-    ws.onerror = () => {
-      discordGatewayReady = false;
-    };
-
-    ws.onclose = () => {
-      discordGatewayReady = false;
-      if (heartbeat) clearInterval(heartbeat);
-      if (discordGatewaySocket === ws) discordGatewaySocket = null;
-      discordGatewayReconnectTimer = setTimeout(() => startDiscordGateway().catch(() => {}), 10000);
-    };
-  } catch {
-    discordGatewayReady = false;
-    discordGatewayReconnectTimer = setTimeout(() => startDiscordGateway().catch(() => {}), 15000);
-  }
 }
 const say = (ch, c) => ch && discord('POST', `/channels/${ch}/messages`, { content: c, allowed_mentions: { parse: [] } });
 const notify = c => say(getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID, c);
@@ -414,7 +311,7 @@ async function syncMember(U) {
 const esc = x => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const page = (t, body) => `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;background:#1d0c5a;color:#fff;padding:30px;max-width:640px;margin:auto"><h2 style="color:#ffd23f">${t}</h2>${body}<p><a style="color:#ffd23f" href="/">← Voltar ao site</a></p>`;
 const REDIRECT = BASE + '/auth/callback';
-app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, publicKeySet: !!E.DISCORD_PUBLIC_KEY, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
+app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
 app.get('/auth/discord', (req, res) => {
   if (!req.user || !req.user.verified) return res.redirect('/');
   const id = E.DISCORD_CLIENT_ID || '';
@@ -511,10 +408,6 @@ app.post('/api/tickets/:id/msg', needVerified, (req, res) => {
   const staff = t.user_id !== req.user.id, now = Date.now(); run('INSERT INTO ticket_msgs(ticket_id,author_id,author,staff,text,file,at) VALUES(?,?,?,?,?,?,?)', t.id, req.user.id, req.user.roblox_name, staff ? 1 : 0, text, file, now);
   if (staff) { run("UPDATE tickets SET status='pendente',lsm=?,updated=?,first_reply=COALESCE(first_reply,?),assignee=COALESCE(assignee,?) WHERE id=?", now, now, now, req.user.id, t.id); notifyUser(t.user_id, `Nova resposta no atendimento ${t.protocol}.`); }
   else run("UPDATE tickets SET status='aberto',lum=?,updated=? WHERE id=?", now, now, t.id); res.json({ ok: 1 });
-  if (t.thread_id && text) dapi('POST', `/channels/${t.thread_id}/messages`, {
-    content: `**${req.user.roblox_name}${staff ? ' (Equipe)' : ''}:** ${text}`.slice(0, 1900),
-    allowed_mentions: { parse: [] }
-  }).catch(() => {});
 });
 app.post('/api/tickets/:id/assign', needPerm('tickets'), (req, res) => {
   const t = tk(req.params.id), err = (m, c = 400) => res.status(c).json({ error: m }); if (!t) return res.sendStatus(404); const uid = +req.body.user_id || req.user.id;
@@ -585,18 +478,8 @@ const cleanSched = x => { if (!x || typeof x !== 'object') return null; const o 
 const ensureCats = p => { if (!one('SELECT 1 FROM panel_cats WHERE panel_id=?', p.id)) CATS.forEach((c, n) => run('INSERT INTO panel_cats(panel_id,label,staff_role,position) VALUES(?,?,?,?)', p.id, c, p.staff_role || '', n)); };
 const panelOf = (i, pid) => pid ? one("SELECT * FROM panels WHERE id=? AND guild_id=? AND kind='tickets'", +pid, i.guild_id) : one("SELECT * FROM panels WHERE guild_id=? AND kind='tickets'", i.guild_id);
 const isStaff = (su, i, t) => !!su && (hasPerm(su, 'tickets') || (!!t.staff_role && ((i.member && i.member.roles) || []).includes(t.staff_role)));
-const PUBKEY = () => {
-  const hex = String(E.DISCORD_PUBLIC_KEY || '').trim();
-  if (!/^[0-9a-f]{64}$/i.test(hex)) return null;
-  try { return crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(hex, 'hex')]), format: 'der', type: 'spki' }); } catch { return null; }
-};
-const sigOk = req => {
-  try {
-    const k = PUBKEY(), timestamp = String(req.headers['x-signature-timestamp'] || ''), signature = String(req.headers['x-signature-ed25519'] || '');
-    if (!k || !timestamp || !/^[0-9a-f]{128}$/i.test(signature)) return false;
-    return crypto.verify(null, Buffer.concat([Buffer.from(timestamp), req.raw || Buffer.alloc(0)]), k, Buffer.from(signature, 'hex'));
-  } catch { return false; }
-};
+const PUBKEY = () => E.DISCORD_PUBLIC_KEY && crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(E.DISCORD_PUBLIC_KEY, 'hex')]), format: 'der', type: 'spki' });
+const sigOk = req => { try { const k = PUBKEY(); return !!k && crypto.verify(null, Buffer.concat([Buffer.from(String(req.headers['x-signature-timestamp'])), req.raw || Buffer.alloc(0)]), k, Buffer.from(String(req.headers['x-signature-ed25519']), 'hex')); } catch { return false; } };
 const ephem = (content, components) => ({ type: 4, data: { flags: 64, content, components: components || [], allowed_mentions: { parse: [] } } });
 const DEFER = { type: 5, data: { flags: 64 } };
 const dUser = i => (i.member && i.member.user) || i.user || {};
@@ -673,13 +556,7 @@ async function handleInter(i, res) {
   return res.json(ephem('Ação desconhecida.'));
 }
 app.post('/api/discord/interactions', (req, res) => {
-  const i = req.body;
-  if (i.type === 1) {
-    const signed = req.headers['x-signature-ed25519'] || req.headers['x-signature-timestamp'];
-    if (signed && !sigOk(req)) return res.status(401).send('assinatura inválida');
-    return res.status(200).type('application/json').json({ type: 1 });
-  }
-  if (!sigOk(req)) return res.status(401).send('assinatura inválida');
+  if (!sigOk(req)) return res.status(401).send('assinatura inválida'); const i = req.body; if (i.type === 1) return res.json({ type: 1 });
   handleInter(i, res).catch(e => { console.error(e); if (!res.headersSent) res.json(ephem('Algo deu errado. Tente novamente.')); });
 });
 
@@ -740,7 +617,7 @@ A.post('/codes', (req, res) => {
 A.get('/codes', (_q, res) => res.json(q('SELECT * FROM rcodes ORDER BY created_at DESC LIMIT 100')));
 A.post('/codes/:code/off', (req, res) => { run('UPDATE rcodes SET active=0 WHERE code=?', req.params.code); res.json({ ok: 1 }); });
 
-A.get('/bot', wrap(async (_q, res) => { const me = E.DISCORD_BOT_TOKEN ? await discord('GET', '/users/@me') : null; res.json({ hasToken: !!E.DISCORD_BOT_TOKEN, botOnline: discordGatewayReady, botName: me?.username || null, log: getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID || '', announce: getS('announce_channel') || '', store: getS('store_open') === '1' }); }));
+A.get('/bot', wrap(async (_q, res) => { const me = E.DISCORD_BOT_TOKEN ? await discord('GET', '/users/@me') : null; res.json({ hasToken: !!E.DISCORD_BOT_TOKEN, botName: me?.username || null, log: getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID || '', announce: getS('announce_channel') || '', store: getS('store_open') === '1', gateway: GW.status, gatewaySince: GW.since, gatewayError: GW.error }); }));
 A.post('/bot', (req, res) => { const b = req.body; [['log_channel', 'log'], ['announce_channel', 'announce']].forEach(([k, f]) => /^\d{0,25}$/.test(String(b[f] || '')) && setS(k, b[f] || '')); if ('store' in b) setS('store_open', b.store ? '1' : '0'); log(req.user.roblox_name, 'config_bot', 'canais/loja'); res.json({ ok: 1 }); });
 A.post('/bot/test', wrap(async (_q, res) => {
   const ch = getS('log_channel') || E.DISCORD_LOG_CHANNEL_ID; if (!E.DISCORD_BOT_TOKEN || !ch) return res.status(400).json({ error: 'Defina DISCORD_BOT_TOKEN no .env e o ID do canal de logs.' });
@@ -836,8 +713,30 @@ async function tickPanels() { if (!E.DISCORD_BOT_TOKEN) return; for (const p of 
 setInterval(() => tickPanels().catch(() => {}), 60000); setTimeout(() => tickPanels().catch(() => {}), 5000);
 A.delete('/panels/:id', wrap(async (req, res) => { const p = one('SELECT * FROM panels WHERE id=?', +req.params.id); if (!p) return res.sendStatus(404); if (p.message_id) await dapi('DELETE', `/channels/${p.channel_id}/messages/${p.message_id}`).catch(() => {}); run('DELETE FROM panel_cats WHERE panel_id=?', p.id); run('DELETE FROM panels WHERE id=?', p.id); log(req.user.roblox_name, 'painel_removido', p.kind); res.json({ ok: 1 }); }));
 
+const GW = { status: 'desligado', since: null, error: null, ws: null, seq: null, sid: null, resume: null, hb: null };
+function gwStart() {
+  if (!E.DISCORD_BOT_TOKEN) { GW.status = 'sem token'; return; } if (E.BOT_ONLINE === '0') { GW.status = 'desligado'; return; } if (typeof WebSocket === 'undefined') { GW.status = 'indisponível (use Node 22+)'; return; }
+  let ws, ack = true; try { ws = new WebSocket((GW.resume || 'wss://gateway.discord.gg') + '/?v=10&encoding=json'); } catch (e) { GW.error = e.message; clearTimeout(GW.rt); GW.rt = setTimeout(gwStart, 15000); return; }
+  GW.ws = ws; GW.status = 'conectando'; const send = o => { try { ws.send(JSON.stringify(o)); } catch {} };
+  ws.onmessage = ev => {
+    if (GW.ws !== ws) return; let m; try { m = JSON.parse(ev.data); } catch { return; } if (m.s != null) GW.seq = m.s;
+    if (m.op === 10) {
+      clearInterval(GW.hb); ack = true; GW.hb = setInterval(() => { if (!ack) return ws.close(4000); ack = false; send({ op: 1, d: GW.seq }); }, m.d.heartbeat_interval);
+      if (GW.sid) send({ op: 6, d: { token: E.DISCORD_BOT_TOKEN, session_id: GW.sid, seq: GW.seq } });
+      else send({ op: 2, d: { token: E.DISCORD_BOT_TOKEN, intents: 0, properties: { os: 'linux', browser: 'eb-site', device: 'eb-site' }, presence: { status: 'online', afk: false, activities: [{ name: 'EB do YUNO', type: 3 }] } } });
+    } else if (m.op === 11) ack = true; else if (m.op === 1) send({ op: 1, d: GW.seq }); else if (m.op === 7) ws.close(4000);
+    else if (m.op === 9) { if (!m.d) { GW.sid = null; GW.seq = null; } setTimeout(() => ws.close(4000), 1500); }
+    else if (m.t === 'READY') { GW.sid = m.d.session_id; GW.resume = m.d.resume_gateway_url; GW.status = 'online'; GW.since = Date.now(); GW.error = null; } else if (m.t === 'RESUMED') GW.status = 'online';
+  };
+  ws.onclose = ev => { if (GW.ws !== ws) return; clearInterval(GW.hb); if ([4004, 4010, 4011, 4012, 4013, 4014].includes(ev.code)) { GW.status = 'erro'; GW.error = `O Discord recusou a conexão (código ${ev.code}). Confira o token do bot.`; return; } if ([4007, 4009].includes(ev.code)) { GW.sid = null; GW.seq = null; } GW.status = 'reconectando'; clearTimeout(GW.rt); GW.rt = setTimeout(gwStart, 5000); };
+  ws.onerror = () => { GW.error = 'Falha de conexão com o Discord.'; };
+}
+setTimeout(gwStart, 2000);
+A.post('/app-emojis/sync', wrap(async (req, res) => {
+  const items = Array.isArray(req.body.items) ? req.body.items.slice(0, 60) : [], me = await dapi('GET', '/users/@me'), have = new Set(((await dapi('GET', `/applications/${me.id}/emojis`)).items || []).map(e => e.name)); let created = 0, skipped = 0; const errors = [];
+  for (const it of items) { const name = String(it.name || ''), m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(it.data || ''); if (!/^eb_[a-z0-9_]{2,28}$/.test(name) || !m || m[1].length > 340000) { errors.push(name + ': inválido'); continue; } if (have.has(name)) { skipped++; continue; } try { await dapi('POST', `/applications/${me.id}/emojis`, { name, image: it.data }); created++; } catch (e) { errors.push(name + ': ' + e.message.slice(0, 60)); } }
+  log(req.user.roblox_name, 'emojis_discord', `${created} criados`); res.json({ created, skipped, errors });
+}));
+
 app.use(express.static(path.join(__dirname, 'public')));
-app.listen(+E.PORT || 3000, () => {
-  console.log('EB do YUNO rodando em ' + BASE);
-  startDiscordGateway().catch(() => {});
-});
+app.listen(+E.PORT || 3000, () => console.log('EB do YUNO rodando em ' + BASE));
