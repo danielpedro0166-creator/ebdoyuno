@@ -549,7 +549,7 @@ async function handleInter(i, res) {
   }
   if (ns === 'v' && act === 'check') {
     res.json(DEFER);
-    try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND discord_id=?', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
+    try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND (discord_id IS NULL OR discord_id=?)', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
       if (!(await robloxBio(c.roblox_id)).includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.'); return follow(i, await linkFromDiscord(c, U)); }
     catch { return follow(i, 'Falha ao verificar. Tente novamente.'); }
   }
