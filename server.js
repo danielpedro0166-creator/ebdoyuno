@@ -88,7 +88,10 @@ db.exec('CREATE TABLE IF NOT EXISTS panel_cats(id INTEGER PRIMARY KEY, panel_id 
 // ---------- helpers ----------
 const jget = async (u, o) => { const r = await fetch(u, o); if (!r.ok) throw new Error(`${r.status} ${u}`); return r.json(); };
 const robloxByName = async n => (await jget('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ usernames: [n], excludeBannedUsers: true }) })).data[0];
-const robloxBio = async id => (await jget(`https://users.roblox.com/v1/users/${id}`)).description || '';
+const robloxBio = async id => {
+  const user = await jget(`https://users.roblox.com/v1/users/${id}`);
+  return Object.prototype.hasOwnProperty.call(user, 'description') ? (user.description || '') : null;
+};
 const robloxRole = async (uid, gid) => { const d = (await jget(`https://groups.roblox.com/v2/users/${uid}/groups/roles`)).data; return d.find(g => g.group.id === +gid)?.role || null; };
 async function discord(method, p, body) {
   if (!E.DISCORD_BOT_TOKEN) return null;
@@ -132,7 +135,9 @@ app.post('/api/verify/start', wrap(async (req, res) => {
 app.post('/api/verify/check', wrap(async (req, res) => {
   const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>?', cookies(req).vc || '', Date.now());
   if (!c) return res.status(400).json({ error: 'Código expirado. Gere outro.' });
-  if (!(await robloxBio(c.roblox_id)).includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
+  const bio = await robloxBio(c.roblox_id);
+  if (bio === null) return res.status(503).json({ error: 'O Roblox não está disponibilizando a bio nesta API pública. Aguarde a aprovação manual da equipe.' });
+  if (!bio.includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
   run('UPDATE codes SET used=1 WHERE code=?', c.code);
   const adm = (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(c.roblox_name.toLowerCase()) ? 1 : 0;
   const manual = getS('verif_mode') === 'manual' && !adm; let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
@@ -550,7 +555,22 @@ async function handleInter(i, res) {
   if (ns === 'v' && act === 'check') {
     res.json(DEFER);
     try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND (discord_id IS NULL OR discord_id=?)', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
-      if (!(await robloxBio(c.roblox_id)).includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.'); return follow(i, await linkFromDiscord(c, U)); }
+      const bio = await robloxBio(c.roblox_id);
+      if (bio === null) {
+        let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
+        if (!u) {
+          run('INSERT INTO users(roblox_id,roblox_name,discord_id,discord_name,verified,verif_status) VALUES(?,?,?,?,0,?)', c.roblox_id, c.roblox_name, U.id, U.username, 'pendente');
+          u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
+        } else {
+          run('UPDATE users SET discord_id=?,discord_name=?,roblox_name=?,verif_status=? WHERE id=?', U.id, U.username, c.roblox_name, u.verified ? 'aprovada' : 'pendente', u.id);
+          u = one('SELECT * FROM users WHERE id=?', u.id);
+        }
+        vlog(u, 'pendente', `Roblox não disponibilizou a bio automaticamente; código informado: ${c.code}`, 'sistema');
+        notify(`🛡️ Nova verificação manual pendente: **${c.roblox_name}** ↔ **${U.username || U.id}** — código \`${c.code}\``);
+        return follow(i, '⚠️ O Roblox não está disponibilizando a bio por API pública no momento. Sua solicitação foi enviada à equipe para aprovação manual.');
+      }
+      if (!bio.includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.');
+      return follow(i, await linkFromDiscord(c, U)); }
     catch { return follow(i, 'Falha ao verificar. Tente novamente.'); }
   }
   return res.json(ephem('Ação desconhecida.'));
