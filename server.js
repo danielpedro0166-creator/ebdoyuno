@@ -142,7 +142,24 @@ app.post('/api/verify/check', wrap(async (req, res) => {
   const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>?', cookies(req).vc || '', Date.now());
   if (!c) return res.status(400).json({ error: 'Código expirado. Gere outro.' });
   const bio = await robloxBio(c.roblox_id);
-  if (bio === null) return res.status(503).json({ error: 'O Roblox não está disponibilizando a bio por API pública. Faça a verificação pelo painel do Discord para enviar à equipe.' });
+  if (bio === null) {
+    let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
+    if (u?.blocked) return res.status(403).json({ error: 'Usuário bloqueado.' });
+    if (u?.verified) return res.status(409).json({ error: 'Esta conta já está cadastrada. Entre pelo Discord vinculado ou procure a equipe.' });
+    if (!u) {
+      run('INSERT INTO users(roblox_id,roblox_name,verified,verif_status) VALUES(?,?,0,?)', c.roblox_id, c.roblox_name, 'pendente');
+      u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
+    } else {
+      run('UPDATE users SET roblox_name=?,verif_status=? WHERE id=?', c.roblox_name, 'pendente', u.id);
+      u = one('SELECT * FROM users WHERE id=?', u.id);
+    }
+    run('UPDATE codes SET used=1 WHERE code=?', c.code);
+    vlog(u, 'pendente', `Roblox não disponibilizou a bio; código informado: ${c.code}`, 'sistema');
+    log(c.roblox_name, 'verificacao_site_pendente', c.code);
+    notify(`🛡️ Verificação manual pendente: **${c.roblox_name}** — código informado: \`${c.code}\``);
+    setSess(res, u.id, req.headers['user-agent']);
+    return res.json({ ok: 1, pending: true });
+  }
   if (!bio.includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
   run('UPDATE codes SET used=1 WHERE code=?', c.code);
   const adm = (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(c.roblox_name.toLowerCase()) ? 1 : 0;
