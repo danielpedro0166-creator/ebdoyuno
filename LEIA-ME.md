@@ -19,3 +19,6 @@ No Railway não defina PORT. Monte um Volume em /app/data (banco e comprovantes)
 - server.js, package.json: servidor
 - public/: index.html, banner.png, ícones, manifest.webmanifest, sw.js e (os ícones são gerados dentro do index.html; não há arquivos de emoji)
 - data/: criada sozinha (banco eb.db e comprovantes) — não apague
+
+## Aceite automático (EB principal)
+O site aceita sozinho os pedidos de entrada do grupo principal a cada minuto (precisa de ROBLOX_API_KEY). Para desligar: AUTO_ACCEPT=0. O cargo de recruta é o 'ID do cargo RECRUTA' da comunidade principal, no Painel Administrativo.
