@@ -339,7 +339,63 @@ async function syncMember(U) {
 const esc = x => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const page = (t, body) => `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;background:#1d0c5a;color:#fff;padding:30px;max-width:640px;margin:auto"><h2 style="color:#ffd23f">${t}</h2>${body}<p><a style="color:#ffd23f" href="/">← Voltar ao site</a></p>`;
 const REDIRECT = BASE + '/auth/callback';
-app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
+const ROBLOX_REDIRECT = BASE + '/auth/roblox/callback';
+const ROBLOX_STATE_COOKIE = `rbstate=; HttpOnly; SameSite=Lax; Path=/auth/roblox/callback; Max-Age=0${BASE.startsWith('https') ? '; Secure' : ''}`;
+app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, robloxRedirectUri: ROBLOX_REDIRECT, robloxOAuthConfigured: !!(E.ROBLOX_OAUTH_CLIENT_ID && E.ROBLOX_OAUTH_CLIENT_SECRET), clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
+app.get('/auth/roblox', (req, res) => {
+  if (!E.ROBLOX_OAUTH_CLIENT_ID || !E.ROBLOX_OAUTH_CLIENT_SECRET) return res.status(503).send(page('Login Roblox não configurado', `<p>Cadastre um aplicativo OAuth no Roblox Creator Hub e configure <b>ROBLOX_OAUTH_CLIENT_ID</b> e <b>ROBLOX_OAUTH_CLIENT_SECRET</b> no Railway.</p><p>URI de redirecionamento para cadastrar:</p><p><code>${esc(ROBLOX_REDIRECT)}</code></p>`));
+  const state = crypto.randomBytes(32).toString('hex');
+  res.setHeader('Set-Cookie', `rbstate=${state}; HttpOnly; SameSite=Lax; Path=/auth/roblox/callback; Max-Age=600${BASE.startsWith('https') ? '; Secure' : ''}`);
+  res.redirect('https://apis.roblox.com/oauth/v1/authorize?' + new URLSearchParams({ client_id: E.ROBLOX_OAUTH_CLIENT_ID, redirect_uri: ROBLOX_REDIRECT, response_type: 'code', scope: 'openid profile', state }));
+});
+app.get('/auth/roblox/callback', async (req, res) => {
+  const fail = (status, title, message) => {
+    res.setHeader('Set-Cookie', ROBLOX_STATE_COOKIE);
+    return res.status(status).send(page(title, `<p>${esc(message)}</p>`));
+  };
+  if (req.query.error) return fail(400, 'Login Roblox cancelado', String(req.query.error_description || req.query.error));
+  if (typeof req.query.code !== 'string' || typeof req.query.state !== 'string' || req.query.state !== cookies(req).rbstate) return fail(400, 'Sessão Roblox expirada', 'Volte ao site e tente entrar com Roblox novamente.');
+  if (!E.ROBLOX_OAUTH_CLIENT_ID || !E.ROBLOX_OAUTH_CLIENT_SECRET) return fail(503, 'Login Roblox não configurado', 'O aplicativo OAuth Roblox ainda não está configurado no servidor.');
+  try {
+    const tokenResponse = await fetch('https://apis.roblox.com/oauth/v1/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: req.query.code, redirect_uri: ROBLOX_REDIRECT, client_id: E.ROBLOX_OAUTH_CLIENT_ID, client_secret: E.ROBLOX_OAUTH_CLIENT_SECRET })
+    });
+    const token = await tokenResponse.json().catch(() => ({}));
+    if (!tokenResponse.ok || !token.access_token) return fail(502, 'Login Roblox não concluído', 'O Roblox não aceitou a autorização. Tente novamente.');
+    const profileResponse = await fetch('https://apis.roblox.com/oauth/v1/userinfo', { headers: { Authorization: 'Bearer ' + token.access_token } });
+    if (!profileResponse.ok) return fail(502, 'Não foi possível confirmar a conta', 'O Roblox não retornou os dados da conta. Tente novamente.');
+    const profile = await profileResponse.json(), subject = String(profile.sub || '');
+    if (!/^[1-9]\d{0,14}$/.test(subject) || !Number.isSafeInteger(Number(subject))) return fail(502, 'Conta Roblox inválida', 'O Roblox retornou um identificador inválido.');
+    const robloxId = Number(subject);
+    let robloxName = String(profile.preferred_username || profile.nickname || '').trim();
+    if (!robloxName) robloxName = String((await jget(`https://users.roblox.com/v1/users/${robloxId}`)).name || '').trim();
+    if (!robloxName) return fail(502, 'Conta Roblox inválida', 'Não foi possível obter o nome da conta.');
+    const matches = q('SELECT * FROM users WHERE roblox_id=? ORDER BY id', robloxId);
+    if (matches.length > 1) return fail(409, 'Conta com cadastro duplicado', 'Procure a equipe para corrigir os cadastros duplicados desta conta.');
+    let u = matches[0] || null;
+    if (u?.blocked) return fail(403, 'Conta bloqueada', 'Esta conta está bloqueada. Procure a equipe.');
+    const needsApproval = !u || !u.verified || u.verif_status !== 'aprovada';
+    const adminName = (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(robloxName.toLowerCase());
+    if (!u) {
+      run('INSERT INTO users(roblox_id,roblox_name,verified,is_admin,verif_status) VALUES(?,?,1,?,?)', robloxId, robloxName, adminName ? 1 : 0, 'aprovada');
+      u = one('SELECT * FROM users WHERE roblox_id=?', robloxId);
+    } else {
+      run("UPDATE users SET roblox_name=?,verified=1,is_admin=MAX(is_admin,?),verif_status='aprovada' WHERE id=?", robloxName, adminName ? 1 : 0, u.id);
+      u = one('SELECT * FROM users WHERE id=?', u.id);
+    }
+    if (needsApproval) vlog(u, 'aprovada', 'Verificação de identidade pelo Roblox OAuth', 'sistema');
+    setSess(res, u.id, req.headers['user-agent']);
+    res.append('Set-Cookie', ROBLOX_STATE_COOKIE);
+    log(robloxName, 'login_roblox_oauth', 'identidade confirmada pelo Roblox');
+    if (u.discord_id) await syncMember(u).catch(() => {});
+    res.redirect('/');
+  } catch (e) {
+    console.error('Roblox OAuth callback failed:', e);
+    return fail(502, 'Erro ao entrar com Roblox', 'Não foi possível concluir o login. Tente novamente.');
+  }
+});
 app.get('/auth/discord', (req, res) => {
   if (!req.user || !req.user.verified) return res.redirect('/');
   const id = E.DISCORD_CLIENT_ID || '';
