@@ -5,7 +5,6 @@ const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
 try { process.loadEnvFile(path.join(__dirname, '.env')); } catch {}
 const E = process.env; for (const k of Object.keys(E)) E[k] = String(E[k]).trim().replace(/^["'](.*)["']$/, '$1');
-E.DISCORD_PUBLIC_KEY ||= '61894c774478beecb32222160105183fac3685142a110b2669e5cb867591bb34';
 const BASE = (E.BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
 const UP = path.join(__dirname, 'data', 'uploads'); fs.mkdirSync(UP, { recursive: true });
 const db = new DatabaseSync(path.join(__dirname, 'data', 'eb.db'));
@@ -78,6 +77,9 @@ run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.4.0',
 run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.5.0', '06/12/2026', JSON.stringify({
   novidades: ['Aceite automático de pedidos de entrada no EB principal feito pelo bot do site (a cada minuto)', 'Setores CGEX (patentes do EB principal) e CDE (divisões), liberados por nick, com patentes bloqueáveis', 'Opção de aceitar no grupo ao lado de promoção nas divisões', 'Verificação com confirmação da conta (foto, nick e ID) antes de gerar o código, com botão de copiar'],
   melhorias: ['Painel de verificação do Discord também mostra a conta para confirmar'], correcoes: [], modulos: ['Setores', 'Aceite automático'] }));
+run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.6.0', '06/12/2026', JSON.stringify({
+  novidades: ['Documentos (regras e outros textos) com link para compartilhar, públicos ou só para membros', 'Formulários com perguntas curtas, longas e de múltipla escolha, link para compartilhar e painel de respostas', 'Só quem tem um cargo autorizado no servidor do Discord (configurado no painel) cria documentos e formulários'],
+  melhorias: [], correcoes: [], modulos: ['Documentos', 'Formulários'] }));
 const MODS = ['tickets', 'tickets_admin', 'verificacao'];
 const hasPerm = (u, m) => !!u && (!!u.is_admin || isOwner(u) || !!one('SELECT 1 FROM perms WHERE user_id=? AND module=?', u.id, m));
 const needPerm = m => (req, res, next) => needVerified(req, res, () => hasPerm(req.user, m) ? next() : res.status(403).json({ error: 'Sem permissão para este módulo.' }));
@@ -91,13 +93,14 @@ for (const a of ['ALTER TABLE panels ADD COLUMN banner TEXT', 'ALTER TABLE panel
 db.exec('CREATE TABLE IF NOT EXISTS panel_cats(id INTEGER PRIMARY KEY, panel_id INTEGER, label TEXT, descr TEXT, emoji TEXT, staff_role TEXT, channel_id TEXT, needs_proof INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1, position INTEGER DEFAULT 0)');
 try { db.exec('ALTER TABLE ranks ADD COLUMN blocked INTEGER DEFAULT 0'); } catch {}
 db.exec('CREATE TABLE IF NOT EXISTS sector_nicks(sector TEXT, nick TEXT COLLATE NOCASE, added_by TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(sector,nick))');
+db.exec(`CREATE TABLE IF NOT EXISTS doc_roles(guild_id TEXT, role_id TEXT, PRIMARY KEY(guild_id,role_id));
+CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, title TEXT, body TEXT, vis TEXT DEFAULT 'publico', author_id INTEGER, author TEXT, created INTEGER, updated INTEGER);
+CREATE TABLE IF NOT EXISTS forms(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, title TEXT, descr TEXT, fields TEXT, open INTEGER DEFAULT 1, author_id INTEGER, author TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS form_resp(id INTEGER PRIMARY KEY, form_id INTEGER, user_id INTEGER, nick TEXT, answers TEXT, at INTEGER, UNIQUE(form_id,user_id));`);
 // ---------- helpers ----------
 const jget = async (u, o) => { const r = await fetch(u, o); if (!r.ok) throw new Error(`${r.status} ${u}`); return r.json(); };
 const robloxByName = async n => (await jget('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ usernames: [n], excludeBannedUsers: true }) })).data[0];
-const robloxBio = async id => {
-  const user = await jget(`https://users.roblox.com/v1/users/${id}`);
-  return Object.prototype.hasOwnProperty.call(user, 'description') ? (user.description || '') : null;
-};
+const robloxBio = async id => (await jget(`https://users.roblox.com/v1/users/${id}`)).description || '';
 const robloxRole = async (uid, gid) => { const d = (await jget(`https://groups.roblox.com/v2/users/${uid}/groups/roles`)).data; return d.find(g => g.group.id === +gid)?.role || null; };
 async function discord(method, p, body) {
   if (!E.DISCORD_BOT_TOKEN) return null;
@@ -141,26 +144,7 @@ app.post('/api/verify/start', wrap(async (req, res) => {
 app.post('/api/verify/check', wrap(async (req, res) => {
   const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>?', cookies(req).vc || '', Date.now());
   if (!c) return res.status(400).json({ error: 'Código expirado. Gere outro.' });
-  const bio = await robloxBio(c.roblox_id);
-  if (bio === null) {
-    let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
-    if (u?.blocked) return res.status(403).json({ error: 'Usuário bloqueado.' });
-    if (u?.verified) return res.status(409).json({ error: 'Esta conta já está cadastrada. Entre pelo Discord vinculado ou procure a equipe.' });
-    if (!u) {
-      run('INSERT INTO users(roblox_id,roblox_name,verified,verif_status) VALUES(?,?,0,?)', c.roblox_id, c.roblox_name, 'pendente');
-      u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
-    } else {
-      run('UPDATE users SET roblox_name=?,verif_status=? WHERE id=?', c.roblox_name, 'pendente', u.id);
-      u = one('SELECT * FROM users WHERE id=?', u.id);
-    }
-    run('UPDATE codes SET used=1 WHERE code=?', c.code);
-    vlog(u, 'pendente', `Roblox não disponibilizou a bio; código informado: ${c.code}`, 'sistema');
-    log(c.roblox_name, 'verificacao_site_pendente', c.code);
-    notify(`🛡️ Verificação manual pendente: **${c.roblox_name}** — código informado: \`${c.code}\``);
-    setSess(res, u.id, req.headers['user-agent']);
-    return res.json({ ok: 1, pending: true });
-  }
-  if (!bio.includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
+  if (!(await robloxBio(c.roblox_id)).includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
   run('UPDATE codes SET used=1 WHERE code=?', c.code);
   const adm = (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(c.roblox_name.toLowerCase()) ? 1 : 0;
   const manual = getS('verif_mode') === 'manual' && !adm; let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
@@ -339,63 +323,7 @@ async function syncMember(U) {
 const esc = x => String(x).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const page = (t, body) => `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui;background:#1d0c5a;color:#fff;padding:30px;max-width:640px;margin:auto"><h2 style="color:#ffd23f">${t}</h2>${body}<p><a style="color:#ffd23f" href="/">← Voltar ao site</a></p>`;
 const REDIRECT = BASE + '/auth/callback';
-const ROBLOX_REDIRECT = BASE + '/auth/roblox/callback';
-const ROBLOX_STATE_COOKIE = `rbstate=; HttpOnly; SameSite=Lax; Path=/auth/roblox/callback; Max-Age=0${BASE.startsWith('https') ? '; Secure' : ''}`;
-app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, robloxRedirectUri: ROBLOX_REDIRECT, robloxOAuthConfigured: !!(E.ROBLOX_OAUTH_CLIENT_ID && E.ROBLOX_OAUTH_CLIENT_SECRET), clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
-app.get('/auth/roblox', (req, res) => {
-  if (!E.ROBLOX_OAUTH_CLIENT_ID || !E.ROBLOX_OAUTH_CLIENT_SECRET) return res.status(503).send(page('Login Roblox não configurado', `<p>Cadastre um aplicativo OAuth no Roblox Creator Hub e configure <b>ROBLOX_OAUTH_CLIENT_ID</b> e <b>ROBLOX_OAUTH_CLIENT_SECRET</b> no Railway.</p><p>URI de redirecionamento para cadastrar:</p><p><code>${esc(ROBLOX_REDIRECT)}</code></p>`));
-  const state = crypto.randomBytes(32).toString('hex');
-  res.setHeader('Set-Cookie', `rbstate=${state}; HttpOnly; SameSite=Lax; Path=/auth/roblox/callback; Max-Age=600${BASE.startsWith('https') ? '; Secure' : ''}`);
-  res.redirect('https://apis.roblox.com/oauth/v1/authorize?' + new URLSearchParams({ client_id: E.ROBLOX_OAUTH_CLIENT_ID, redirect_uri: ROBLOX_REDIRECT, response_type: 'code', scope: 'openid profile', state }));
-});
-app.get('/auth/roblox/callback', async (req, res) => {
-  const fail = (status, title, message) => {
-    res.setHeader('Set-Cookie', ROBLOX_STATE_COOKIE);
-    return res.status(status).send(page(title, `<p>${esc(message)}</p>`));
-  };
-  if (req.query.error) return fail(400, 'Login Roblox cancelado', String(req.query.error_description || req.query.error));
-  if (typeof req.query.code !== 'string' || typeof req.query.state !== 'string' || req.query.state !== cookies(req).rbstate) return fail(400, 'Sessão Roblox expirada', 'Volte ao site e tente entrar com Roblox novamente.');
-  if (!E.ROBLOX_OAUTH_CLIENT_ID || !E.ROBLOX_OAUTH_CLIENT_SECRET) return fail(503, 'Login Roblox não configurado', 'O aplicativo OAuth Roblox ainda não está configurado no servidor.');
-  try {
-    const tokenResponse = await fetch('https://apis.roblox.com/oauth/v1/token', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ grant_type: 'authorization_code', code: req.query.code, redirect_uri: ROBLOX_REDIRECT, client_id: E.ROBLOX_OAUTH_CLIENT_ID, client_secret: E.ROBLOX_OAUTH_CLIENT_SECRET })
-    });
-    const token = await tokenResponse.json().catch(() => ({}));
-    if (!tokenResponse.ok || !token.access_token) return fail(502, 'Login Roblox não concluído', 'O Roblox não aceitou a autorização. Tente novamente.');
-    const profileResponse = await fetch('https://apis.roblox.com/oauth/v1/userinfo', { headers: { Authorization: 'Bearer ' + token.access_token } });
-    if (!profileResponse.ok) return fail(502, 'Não foi possível confirmar a conta', 'O Roblox não retornou os dados da conta. Tente novamente.');
-    const profile = await profileResponse.json(), subject = String(profile.sub || '');
-    if (!/^[1-9]\d{0,14}$/.test(subject) || !Number.isSafeInteger(Number(subject))) return fail(502, 'Conta Roblox inválida', 'O Roblox retornou um identificador inválido.');
-    const robloxId = Number(subject);
-    let robloxName = String(profile.preferred_username || profile.nickname || '').trim();
-    if (!robloxName) robloxName = String((await jget(`https://users.roblox.com/v1/users/${robloxId}`)).name || '').trim();
-    if (!robloxName) return fail(502, 'Conta Roblox inválida', 'Não foi possível obter o nome da conta.');
-    const matches = q('SELECT * FROM users WHERE roblox_id=? ORDER BY id', robloxId);
-    if (matches.length > 1) return fail(409, 'Conta com cadastro duplicado', 'Procure a equipe para corrigir os cadastros duplicados desta conta.');
-    let u = matches[0] || null;
-    if (u?.blocked) return fail(403, 'Conta bloqueada', 'Esta conta está bloqueada. Procure a equipe.');
-    const needsApproval = !u || !u.verified || u.verif_status !== 'aprovada';
-    const adminName = (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(robloxName.toLowerCase());
-    if (!u) {
-      run('INSERT INTO users(roblox_id,roblox_name,verified,is_admin,verif_status) VALUES(?,?,1,?,?)', robloxId, robloxName, adminName ? 1 : 0, 'aprovada');
-      u = one('SELECT * FROM users WHERE roblox_id=?', robloxId);
-    } else {
-      run("UPDATE users SET roblox_name=?,verified=1,is_admin=MAX(is_admin,?),verif_status='aprovada' WHERE id=?", robloxName, adminName ? 1 : 0, u.id);
-      u = one('SELECT * FROM users WHERE id=?', u.id);
-    }
-    if (needsApproval) vlog(u, 'aprovada', 'Verificação de identidade pelo Roblox OAuth', 'sistema');
-    setSess(res, u.id, req.headers['user-agent']);
-    res.append('Set-Cookie', ROBLOX_STATE_COOKIE);
-    log(robloxName, 'login_roblox_oauth', 'identidade confirmada pelo Roblox');
-    if (u.discord_id) await syncMember(u).catch(() => {});
-    res.redirect('/');
-  } catch (e) {
-    console.error('Roblox OAuth callback failed:', e);
-    return fail(502, 'Erro ao entrar com Roblox', 'Não foi possível concluir o login. Tente novamente.');
-  }
-});
+app.get('/auth/info', (req, res) => res.json({ baseUrl: BASE, redirectUri: REDIRECT, clientIdOk: /^\d{17,20}$/.test(E.DISCORD_CLIENT_ID || ''), clientSecretSet: !!E.DISCORD_CLIENT_SECRET, botTokenSet: !!E.DISCORD_BOT_TOKEN }));
 app.get('/auth/discord', (req, res) => {
   if (!req.user || !req.user.verified) return res.redirect('/');
   const id = E.DISCORD_CLIENT_ID || '';
@@ -562,18 +490,8 @@ const cleanSched = x => { if (!x || typeof x !== 'object') return null; const o 
 const ensureCats = p => { if (!one('SELECT 1 FROM panel_cats WHERE panel_id=?', p.id)) CATS.forEach((c, n) => run('INSERT INTO panel_cats(panel_id,label,staff_role,position) VALUES(?,?,?,?)', p.id, c, p.staff_role || '', n)); };
 const panelOf = (i, pid) => pid ? one("SELECT * FROM panels WHERE id=? AND guild_id=? AND kind='tickets'", +pid, i.guild_id) : one("SELECT * FROM panels WHERE guild_id=? AND kind='tickets'", i.guild_id);
 const isStaff = (su, i, t) => !!su && (hasPerm(su, 'tickets') || (!!t.staff_role && ((i.member && i.member.roles) || []).includes(t.staff_role)));
-const PUBKEY = () => {
-  const hex = String(E.DISCORD_PUBLIC_KEY || '').trim();
-  if (!/^[0-9a-f]{64}$/i.test(hex)) return null;
-  try { return crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(hex, 'hex')]), format: 'der', type: 'spki' }); } catch { return null; }
-};
-const sigOk = req => {
-  try {
-    const k = PUBKEY(), timestamp = String(req.headers['x-signature-timestamp'] || ''), signature = String(req.headers['x-signature-ed25519'] || '');
-    if (!k || !timestamp || !/^[0-9a-f]{128}$/i.test(signature)) return false;
-    return crypto.verify(null, Buffer.concat([Buffer.from(timestamp), req.raw || Buffer.alloc(0)]), k, Buffer.from(signature, 'hex'));
-  } catch { return false; }
-};
+const PUBKEY = () => E.DISCORD_PUBLIC_KEY && crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(E.DISCORD_PUBLIC_KEY, 'hex')]), format: 'der', type: 'spki' });
+const sigOk = req => { try { const k = PUBKEY(); return !!k && crypto.verify(null, Buffer.concat([Buffer.from(String(req.headers['x-signature-timestamp'])), req.raw || Buffer.alloc(0)]), k, Buffer.from(String(req.headers['x-signature-ed25519']), 'hex')); } catch { return false; } };
 const ephem = (content, components) => ({ type: 4, data: { flags: 64, content, components: components || [], allowed_mentions: { parse: [] } } });
 const DEFER = { type: 5, data: { flags: 64 } };
 const dUser = i => (i.member && i.member.user) || i.user || {};
@@ -592,26 +510,6 @@ async function linkFromDiscord(c, U) {
   vlog(u, u.verified ? 'aprovada' : 'pendente', 'verificação pelo painel do Discord', 'sistema'); log(c.roblox_name, 'verificacao_discord', U.username || U.id);
   if (!u.verified) return '⏳ Conta confirmada! Aguarde a aprovação da equipe. Você será avisado.';
   const r = await syncMember(u).catch(() => []); return `✅ Verificado como **${u.roblox_name}**! ${r.some(x => x.ok) ? 'Seus cargos foram atualizados.' : 'A equipe ainda não configurou os cargos deste servidor.'}`;
-}
-function queueManualDiscordVerification(c, U) {
-  const byRb = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id), byDc = one('SELECT * FROM users WHERE discord_id=?', U.id);
-  if (byRb?.blocked) return '❌ Esta conta está bloqueada. Procure a equipe.';
-  if (byRb?.discord_id && byRb.discord_id !== U.id) { vlog(byRb, 'duplicada', 'Outro Discord tentou vincular esta conta Roblox', 'sistema'); return '❌ Esta conta Roblox já está vinculada a outro Discord. Procure a equipe.'; }
-  if (byDc && byDc.roblox_id !== c.roblox_id) { vlog(byDc, 'duplicada', 'Discord já vinculado a outra conta Roblox', 'sistema'); return '❌ Seu Discord já está vinculado a outra conta Roblox. Procure a equipe.'; }
-  if (byRb?.verified && byRb.discord_id === U.id) return linkFromDiscord(c, U);
-  let u = byRb;
-  if (!u) {
-    run('INSERT INTO users(roblox_id,roblox_name,discord_id,discord_name,verified,verif_status) VALUES(?,?,?,?,0,?)', c.roblox_id, c.roblox_name, U.id, U.username, 'pendente');
-    u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
-  } else {
-    run('UPDATE users SET discord_id=?,discord_name=?,roblox_name=?,verif_status=? WHERE id=?', U.id, U.username, c.roblox_name, 'pendente', u.id);
-    u = one('SELECT * FROM users WHERE id=?', u.id);
-  }
-  run('UPDATE codes SET used=1 WHERE code=?', c.code);
-  vlog(u, 'pendente', `Roblox não disponibilizou a bio; código informado: ${c.code}`, 'sistema');
-  log(c.roblox_name, 'verificacao_discord_pendente', U.username || U.id);
-  notify(`🛡️ Verificação manual pendente: **${c.roblox_name}** ↔ **${U.username || U.id}** — código \`${c.code}\``);
-  return '⚠️ O Roblox não está disponibilizando a bio por API pública. Sua solicitação foi enviada à equipe para aprovação manual.';
 }
 async function handleInter(i, res) {
   const id = String(i.data?.custom_id || ''), [, ns, act, a1, a2] = id.split(':'), U = dUser(i), su = one('SELECT * FROM users WHERE discord_id=?', U.id);
@@ -671,23 +569,14 @@ async function handleInter(i, res) {
   }
   if (ns === 'v' && act === 'check') {
     res.json(DEFER);
-    try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND (discord_id IS NULL OR discord_id=?)', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
-      const bio = await robloxBio(c.roblox_id);
-      if (bio === null) return follow(i, await queueManualDiscordVerification(c, U));
-      if (!bio.includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.');
-      return follow(i, await linkFromDiscord(c, U)); }
+    try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND discord_id=?', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
+      if (!(await robloxBio(c.roblox_id)).includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.'); return follow(i, await linkFromDiscord(c, U)); }
     catch { return follow(i, 'Falha ao verificar. Tente novamente.'); }
   }
   return res.json(ephem('Ação desconhecida.'));
 }
 app.post('/api/discord/interactions', (req, res) => {
-  const i = req.body;
-  if (i.type === 1) {
-    const signed = req.headers['x-signature-ed25519'] || req.headers['x-signature-timestamp'];
-    if (signed && !sigOk(req)) return res.status(401).send('assinatura inválida');
-    return res.status(200).type('application/json').json({ type: 1 });
-  }
-  if (!sigOk(req)) return res.status(401).send('assinatura inválida');
+  if (!sigOk(req)) return res.status(401).send('assinatura inválida'); const i = req.body; if (i.type === 1) return res.json({ type: 1 });
   handleInter(i, res).catch(e => { console.error(e); if (!res.headersSent) res.json(ephem('Algo deu errado. Tente novamente.')); });
 });
 
@@ -728,6 +617,45 @@ app.post('/api/sector/:id/accept', needSector, wrap(async (req, res) => {
   const t = await jget(`https://users.roblox.com/v1/users/${uid}`).catch(() => null), nick = t?.name || String(uid), rn = one('SELECT name FROM ranks WHERE community_id=? AND role_id=?', c.id, full.recruit_role)?.name || 'Membro';
   addReq(full, req.user, nick, uid, { name: 'Sem grupo' }, { name: rn, role_id: full.recruit_role || 0 }, `Aceite pelo setor ${SECTORS[sid].name}`, '', st, m2); log(req.user.roblox_name, 'setor_' + sid + '_aceite', `${nick} em ${c.name} (${st})`); res.json({ ok: st === 'concluida', msg: m2 });
 }));
+
+const rcache = new Map();
+async function canDocs(u) {
+  if (!u) return false; if (isOwner(u)) return true; if (!u.discord_id || !E.DISCORD_BOT_TOKEN) return false; const hit = rcache.get(u.id); if (hit && Date.now() - hit.t < 60000) return hit.v; let v = false;
+  for (const g of q('SELECT DISTINCT guild_id FROM doc_roles').map(x => x.guild_id)) { try { const m = await dapi('GET', `/guilds/${g}/members/${u.discord_id}`), want = q('SELECT role_id FROM doc_roles WHERE guild_id=?', g).map(x => x.role_id); if ((m.roles || []).some(r => want.includes(r))) { v = true; break; } } catch {} }
+  rcache.set(u.id, { v, t: Date.now() }); return v;
+}
+const needDocs = (req, res, next) => needVerified(req, res, async () => { try { (await canDocs(req.user)) ? next() : res.status(403).json({ error: 'Só quem tem um cargo autorizado no servidor pode criar documentos e formulários.' }); } catch { res.sendStatus(500); } });
+const mkSlug = t => String(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) + '-' + crypto.randomBytes(3).toString('hex');
+const md = t => { let out = '', ul = false; const inl = x => esc(x).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>'); for (const ln of String(t).split('\n')) { const li = /^\s*[-*] (.*)/.exec(ln); if (li) { if (!ul) { out += '<ul>'; ul = true; } out += `<li>${inl(li[1])}</li>`; continue; } if (ul) { out += '</ul>'; ul = false; } if (/^## /.test(ln)) out += `<h3>${inl(ln.slice(3))}</h3>`; else if (/^# /.test(ln)) out += `<h2>${inl(ln.slice(2))}</h2>`; else if (ln.trim()) out += `<p>${inl(ln)}</p>`; } return out + (ul ? '</ul>' : ''); };
+const mine = (u, row) => !!row && (row.author_id === u.id || isOwner(u));
+app.get('/api/docs/can', needVerified, wrap(async (req, res) => res.json({ can: await canDocs(req.user) })));
+app.get('/api/docs', needVerified, (req, res) => res.json(q('SELECT id,slug,title,vis,author,author_id,updated FROM docs ORDER BY updated DESC LIMIT 200').map(d => ({ ...d, link: `${BASE}/d/${d.slug}`, mine: mine(req.user, d) }))));
+app.get('/api/docs/:id', needVerified, (req, res) => { const d = one('SELECT * FROM docs WHERE id=?', +req.params.id); d ? res.json(d) : res.sendStatus(404); });
+const docBody = b => ({ title: String(b.title || '').trim().slice(0, 120), body: String(b.body || '').slice(0, 20000), vis: b.vis === 'membros' ? 'membros' : 'publico' });
+app.post('/api/docs', needDocs, (req, res) => { const d = docBody(req.body); if (!d.title || !d.body.trim()) return res.status(400).json({ error: 'Informe o título e o texto.' }); const slug = mkSlug(d.title), now = Date.now(); run('INSERT INTO docs(slug,title,body,vis,author_id,author,created,updated) VALUES(?,?,?,?,?,?,?,?)', slug, d.title, d.body, d.vis, req.user.id, req.user.roblox_name, now, now); log(req.user.roblox_name, 'documento_criado', d.title); res.json({ slug, link: `${BASE}/d/${slug}` }); });
+app.put('/api/docs/:id', needDocs, (req, res) => { const r = one('SELECT * FROM docs WHERE id=?', +req.params.id); if (!mine(req.user, r)) return res.status(r ? 403 : 404).json({ error: 'Só o autor edita este documento.' }); const d = docBody(req.body); if (!d.title || !d.body.trim()) return res.status(400).json({ error: 'Informe o título e o texto.' }); run('UPDATE docs SET title=?,body=?,vis=?,updated=? WHERE id=?', d.title, d.body, d.vis, Date.now(), r.id); log(req.user.roblox_name, 'documento_editado', d.title); res.json({ ok: 1 }); });
+app.delete('/api/docs/:id', needDocs, (req, res) => { const r = one('SELECT * FROM docs WHERE id=?', +req.params.id); if (!mine(req.user, r)) return res.status(r ? 403 : 404).json({ error: 'Só o autor exclui este documento.' }); run('DELETE FROM docs WHERE id=?', r.id); log(req.user.roblox_name, 'documento_excluido', r.title); res.json({ ok: 1 }); });
+const cleanFields = f => { if (!Array.isArray(f) || !f.length || f.length > 30) return null; const o = []; for (const x of f) { const label = String(x.label || '').trim().slice(0, 100), type = ['text', 'long', 'choice'].includes(x.type) ? x.type : 'text', options = type === 'choice' ? (Array.isArray(x.options) ? x.options : []).map(y => String(y).trim().slice(0, 60)).filter(Boolean).slice(0, 20) : []; if (!label || (type === 'choice' && options.length < 2)) return null; o.push({ label, type, options, required: !!x.required }); } return o; };
+app.get('/api/forms', needVerified, (req, res) => res.json(q('SELECT id,slug,title,descr,open,author,author_id,(SELECT COUNT(*) FROM form_resp WHERE form_id=forms.id) n FROM forms ORDER BY id DESC LIMIT 200').map(f => ({ ...f, link: `${BASE}/f/${f.slug}`, mine: mine(req.user, f), answered: !!one('SELECT 1 FROM form_resp WHERE form_id=? AND user_id=?', f.id, req.user.id) }))));
+app.get('/api/forms/:id', needDocs, (req, res) => { const f = one('SELECT * FROM forms WHERE id=?', +req.params.id); f ? res.json({ ...f, fields: JSON.parse(f.fields) }) : res.sendStatus(404); });
+app.post('/api/forms', needDocs, (req, res) => { const b = req.body, title = String(b.title || '').trim().slice(0, 120), f = cleanFields(b.fields); if (!title || !f) return res.status(400).json({ error: 'Informe o título e os campos (perguntas de múltipla escolha precisam de 2 opções ou mais).' }); const slug = mkSlug(title); run('INSERT INTO forms(slug,title,descr,fields,open,author_id,author,created) VALUES(?,?,?,?,?,?,?,?)', slug, title, String(b.descr || '').slice(0, 1000), JSON.stringify(f), b.open === false ? 0 : 1, req.user.id, req.user.roblox_name, Date.now()); log(req.user.roblox_name, 'formulario_criado', title); res.json({ slug, link: `${BASE}/f/${slug}` }); });
+app.put('/api/forms/:id', needDocs, (req, res) => { const r = one('SELECT * FROM forms WHERE id=?', +req.params.id); if (!mine(req.user, r)) return res.status(r ? 403 : 404).json({ error: 'Só o autor edita este formulário.' }); const b = req.body, title = String(b.title || '').trim().slice(0, 120), f = cleanFields(b.fields); if (!title || !f) return res.status(400).json({ error: 'Título ou campos inválidos.' }); if (one('SELECT 1 FROM form_resp WHERE form_id=?', r.id) && JSON.stringify(f) !== r.fields) return res.status(409).json({ error: 'Este formulário já tem respostas: não dá para mudar os campos. Crie um novo ou feche este.' }); run('UPDATE forms SET title=?,descr=?,fields=?,open=? WHERE id=?', title, String(b.descr || '').slice(0, 1000), JSON.stringify(f), b.open === false ? 0 : 1, r.id); res.json({ ok: 1 }); });
+app.delete('/api/forms/:id', needDocs, (req, res) => { const r = one('SELECT * FROM forms WHERE id=?', +req.params.id); if (!mine(req.user, r)) return res.status(r ? 403 : 404).json({ error: 'Só o autor exclui este formulário.' }); run('DELETE FROM form_resp WHERE form_id=?', r.id); run('DELETE FROM forms WHERE id=?', r.id); log(req.user.roblox_name, 'formulario_excluido', r.title); res.json({ ok: 1 }); });
+app.get('/api/forms/:id/responses', needDocs, (req, res) => { const f = one('SELECT * FROM forms WHERE id=?', +req.params.id); if (!mine(req.user, f)) return res.status(f ? 403 : 404).json({ error: 'Só o autor vê as respostas.' }); res.json({ fields: JSON.parse(f.fields), rows: q('SELECT nick,answers,at FROM form_resp WHERE form_id=? ORDER BY id DESC LIMIT 500', f.id).map(r => ({ ...r, answers: JSON.parse(r.answers) })) }); });
+const loginMsg = t => page(t, '<p>Entre no site com o seu Roblox para continuar.</p><p><a style="color:#ffd23f" href="/">Ir para o site</a></p>');
+app.get('/d/:slug', (req, res) => { const d = one('SELECT * FROM docs WHERE slug=?', req.params.slug); if (!d) return res.status(404).send(page('Documento não encontrado', '<p>Este link não existe ou foi removido.</p>')); if (d.vis === 'membros' && !(req.user && req.user.verified)) return res.status(401).send(loginMsg('Documento restrito aos membros')); res.send(page(esc(d.title), `<div style="line-height:1.7">${md(d.body)}</div><p style="color:#b9a8f0"><small>Publicado por ${esc(d.author)} · ${esc(new Date(d.updated).toLocaleDateString('pt-BR'))}</small></p>`)); });
+app.get('/f/:slug', (req, res) => {
+  const f = one('SELECT * FROM forms WHERE slug=?', req.params.slug); if (!f) return res.status(404).send(page('Formulário não encontrado', '<p>Este link não existe ou foi removido.</p>')); if (!(req.user && req.user.verified)) return res.status(401).send(loginMsg(f.title));
+  if (!f.open) return res.send(page(esc(f.title), '<p>Este formulário está fechado.</p>')); if (one('SELECT 1 FROM form_resp WHERE form_id=? AND user_id=?', f.id, req.user.id)) return res.send(page(esc(f.title), '<p>Você já respondeu este formulário. Obrigado!</p>'));
+  const fl = JSON.parse(f.fields), inp = (x, i) => `<label style="display:block;margin:14px 0 4px"><b>${esc(x.label)}${x.required ? ' *' : ''}</b></label>` + (x.type === 'long' ? `<textarea id="q${i}" rows="4" style="width:100%"></textarea>` : x.type === 'choice' ? `<select id="q${i}" style="width:100%"><option value="">Escolha…</option>${x.options.map(o => `<option>${esc(o)}</option>`).join('')}</select>` : `<input id="q${i}" style="width:100%">`);
+  res.send(page(esc(f.title), `<p>${esc(f.descr || '')}</p>${fl.map(inp).join('')}<p><button id="b" style="padding:12px 22px;border:0;border-radius:12px;background:#ffd23f;font-weight:700;cursor:pointer">Enviar respostas</button> <span id="m"></span></p><script>b.onclick=async()=>{const a=[...document.querySelectorAll('[id^=q]')].map(e=>e.value);const r=await fetch('/f/${esc(f.slug)}',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({answers:a})}),j=await r.json();m.textContent=r.ok?'Respostas enviadas. Obrigado!':j.error;if(r.ok)b.disabled=true}</script>`));
+});
+app.post('/f/:slug', (req, res) => {
+  const f = one('SELECT * FROM forms WHERE slug=?', req.params.slug), err = (m, c = 400) => res.status(c).json({ error: m }); if (!f) return err('Formulário não encontrado.', 404); if (!(req.user && req.user.verified)) return err('Entre no site com o seu Roblox para responder.', 401); if (!f.open) return err('Este formulário está fechado.', 403);
+  if (limited('fr' + req.user.id, 10, 36e5)) return err('Muitas tentativas.', 429); const fl = JSON.parse(f.fields), a = Array.isArray(req.body.answers) ? req.body.answers : [], out = [];
+  for (let i = 0; i < fl.length; i++) { const v = String(a[i] == null ? '' : a[i]).trim().slice(0, 2000); if (fl[i].required && !v) return err(`Responda: ${fl[i].label}`); if (v && fl[i].type === 'choice' && !fl[i].options.includes(v)) return err(`Opção inválida em: ${fl[i].label}`); out.push(v); }
+  try { run('INSERT INTO form_resp(form_id,user_id,nick,answers,at) VALUES(?,?,?,?,?)', f.id, req.user.id, req.user.roblox_name, JSON.stringify(out), Date.now()); } catch { return err('Você já respondeu este formulário.', 409); } log(req.user.roblox_name, 'formulario_respondido', f.title); res.json({ ok: 1 });
+});
 
 // ---------- admin ----------
 const A = express.Router(); app.use('/api/admin', needAdmin, A);
@@ -907,9 +835,9 @@ A.post('/app-emojis/sync', wrap(async (req, res) => {
   log(req.user.roblox_name, 'emojis_discord', `${created} criados`); res.json({ created, skipped, errors });
 }));
 
-const AA = { last: null, accepted: 0, error: null, running: false };
+const AA = { last: null, accepted: 0, error: null };
 async function autoAccept() {
-  if (!E.ROBLOX_API_KEY || E.AUTO_ACCEPT === '0' || AA.running) return; const c = one('SELECT * FROM communities WHERE is_main=1 AND active=1'); if (!c) return; AA.running = true; AA.last = Date.now();
+  if (!E.ROBLOX_API_KEY || E.AUTO_ACCEPT === '0') return; const c = one('SELECT * FROM communities WHERE is_main=1 AND active=1'); if (!c) return; AA.last = Date.now();
   try {
     const r = await fetch(`https://apis.roblox.com/cloud/v2/groups/${c.group_id}/join-requests?maxPageSize=25`, { headers: { 'x-api-key': E.ROBLOX_API_KEY } }); if (!r.ok) { AA.error = `Roblox respondeu ${r.status} ao listar os pedidos`; return; } AA.error = null;
     for (const jr of ((await r.json()).groupJoinRequests || []).slice(0, 25)) {
@@ -920,7 +848,7 @@ async function autoAccept() {
       const t = await jget(`https://users.roblox.com/v1/users/${uid}`).catch(() => null), nick = t?.name || String(uid), rn = one('SELECT name FROM ranks WHERE community_id=? AND role_id=?', c.id, c.recruit_role)?.name || 'Membro';
       addReq(c, { id: 0 }, nick, uid, { name: 'Sem grupo' }, { name: rn, role_id: c.recruit_role || 0 }, 'Aceite automático', '', st, msg, 'Bot (automático)'); AA.accepted++; log('Bot', 'aceite_automatico', `${nick} em ${c.name}`); notify(`🪖 **${nick}** foi aceito automaticamente em **${c.name}**.`);
     }
-  } catch (e) { AA.error = String(e.message).slice(0, 120); } finally { AA.running = false; }
+  } catch (e) { AA.error = String(e.message).slice(0, 120); }
 }
 setInterval(() => autoAccept().catch(() => {}), 60000); setTimeout(() => autoAccept().catch(() => {}), 8000);
 A.get('/sectors', (_q, res) => res.json(Object.keys(SECTORS).map(id => ({ id, name: SECTORS[id].name, nicks: q('SELECT nick FROM sector_nicks WHERE sector=? ORDER BY nick', id).map(x => x.nick) }))));
@@ -929,6 +857,9 @@ A.post('/sectors/nick', (req, res) => {
   if (req.body.on) run('INSERT OR REPLACE INTO sector_nicks(sector,nick,added_by) VALUES(?,?,?)', id, nick, req.user.roblox_name); else run('DELETE FROM sector_nicks WHERE sector=? AND nick=? COLLATE NOCASE', id, nick);
   log(req.user.roblox_name, req.body.on ? 'setor_nick_adicionado' : 'setor_nick_removido', `${id}: ${nick}`); res.json({ ok: 1 });
 });
+
+A.get('/doc-roles', (_q, res) => res.json(q('SELECT guild_id,role_id FROM doc_roles ORDER BY guild_id')));
+A.post('/doc-roles', (req, res) => { const g = String(req.body.guild || ''), r = String(req.body.role || ''); if (!/^\d{5,25}$/.test(g) || !/^\d{5,25}$/.test(r)) return res.status(400).json({ error: 'Servidor ou cargo inválido.' }); if (req.body.on) run('INSERT OR IGNORE INTO doc_roles(guild_id,role_id) VALUES(?,?)', g, r); else run('DELETE FROM doc_roles WHERE guild_id=? AND role_id=?', g, r); rcache.clear(); log(req.user.roblox_name, req.body.on ? 'cargo_documentos_add' : 'cargo_documentos_remove', `${g}:${r}`); res.json({ ok: 1 }); });
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.listen(+E.PORT || 3000, () => console.log('EB do YUNO rodando em ' + BASE));
