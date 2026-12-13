@@ -100,7 +100,10 @@ CREATE TABLE IF NOT EXISTS form_resp(id INTEGER PRIMARY KEY, form_id INTEGER, us
 // ---------- helpers ----------
 const jget = async (u, o) => { const r = await fetch(u, o); if (!r.ok) throw new Error(`${r.status} ${u}`); return r.json(); };
 const robloxByName = async n => (await jget('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ usernames: [n], excludeBannedUsers: true }) })).data[0];
-const robloxBio = async id => (await jget(`https://users.roblox.com/v1/users/${id}`)).description || '';
+const robloxBio = async id => {
+  const user = await jget(`https://users.roblox.com/v1/users/${id}`);
+  return Object.prototype.hasOwnProperty.call(user, 'description') ? (user.description || '') : null;
+};
 const robloxRole = async (uid, gid) => { const d = (await jget(`https://groups.roblox.com/v2/users/${uid}/groups/roles`)).data; return d.find(g => g.group.id === +gid)?.role || null; };
 async function discord(method, p, body) {
   if (!E.DISCORD_BOT_TOKEN) return null;
@@ -144,7 +147,26 @@ app.post('/api/verify/start', wrap(async (req, res) => {
 app.post('/api/verify/check', wrap(async (req, res) => {
   const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>?', cookies(req).vc || '', Date.now());
   if (!c) return res.status(400).json({ error: 'Código expirado. Gere outro.' });
-  if (!(await robloxBio(c.roblox_id)).includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
+  const bio = await robloxBio(c.roblox_id);
+  if (bio === null) {
+    let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
+    if (u?.blocked) return res.status(403).json({ error: 'Usuário bloqueado.' });
+    if (u?.verified) return res.status(409).json({ error: 'Esta conta já está cadastrada. Entre pelo Discord vinculado ou procure a equipe.' });
+    if (!u) {
+      run('INSERT INTO users(roblox_id,roblox_name,verified,verif_status) VALUES(?,?,0,?)', c.roblox_id, c.roblox_name, 'pendente');
+      u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
+    } else {
+      run('UPDATE users SET roblox_name=?,verif_status=? WHERE id=?', c.roblox_name, 'pendente', u.id);
+      u = one('SELECT * FROM users WHERE id=?', u.id);
+    }
+    run('UPDATE codes SET used=1 WHERE code=?', c.code);
+    vlog(u, 'pendente', `Roblox não disponibilizou a bio; código informado: ${c.code}`, 'sistema');
+    log(c.roblox_name, 'verificacao_site_pendente', c.code);
+    notify(`🛡️ Verificação manual pendente: **${c.roblox_name}** — código informado: \`${c.code}\``);
+    setSess(res, u.id, req.headers['user-agent']);
+    return res.json({ ok: 1, pending: true });
+  }
+  if (!bio.includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
   run('UPDATE codes SET used=1 WHERE code=?', c.code);
   const adm = (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(c.roblox_name.toLowerCase()) ? 1 : 0;
   const manual = getS('verif_mode') === 'manual' && !adm; let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
@@ -499,6 +521,26 @@ const follow = (i, content, components, embeds) => fetch(`https://discord.com/ap
 const fields = i => { const v = {}; (i.data.components || []).forEach(r => r.components.forEach(c => { v[c.custom_id] = c.value; })); return v; };
 const adminNick = n => (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(String(n).toLowerCase());
 const mkProtocol = () => { const day = new Date().toISOString().slice(0, 10).replace(/-/g, ''); return `EB-${day}-${String(one('SELECT COUNT(*) n FROM tickets WHERE protocol LIKE ?', `EB-${day}-%`).n + 1).padStart(4, '0')}`; };
+function queueManualDiscordVerification(c, U) {
+  const byRb = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id), byDc = one('SELECT * FROM users WHERE discord_id=?', U.id);
+  if (byRb?.blocked) return '❌ Esta conta está bloqueada. Procure a equipe.';
+  if (byRb?.discord_id && byRb.discord_id !== U.id) { vlog(byRb, 'duplicada', 'Outro Discord tentou vincular esta conta Roblox', 'sistema'); return '❌ Esta conta Roblox já está vinculada a outro Discord. Procure a equipe.'; }
+  if (byDc && byDc.roblox_id !== c.roblox_id) { vlog(byDc, 'duplicada', 'Discord já vinculado a outra conta Roblox', 'sistema'); return '❌ Seu Discord já está vinculado a outra conta Roblox. Procure a equipe.'; }
+  if (byRb?.verified && byRb.discord_id === U.id) return '✅ Esta conta já está verificada.';
+  let u = byRb;
+  if (!u) {
+    run('INSERT INTO users(roblox_id,roblox_name,discord_id,discord_name,verified,verif_status) VALUES(?,?,?,?,0,?)', c.roblox_id, c.roblox_name, U.id, U.username, 'pendente');
+    u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
+  } else {
+    run('UPDATE users SET discord_id=?,discord_name=?,roblox_name=?,verif_status=? WHERE id=?', U.id, U.username, c.roblox_name, 'pendente', u.id);
+    u = one('SELECT * FROM users WHERE id=?', u.id);
+  }
+  run('UPDATE codes SET used=1 WHERE code=?', c.code);
+  vlog(u, 'pendente', `Roblox não disponibilizou a bio; código informado: ${c.code}`, 'sistema');
+  log(c.roblox_name, 'verificacao_discord_pendente', U.username || U.id);
+  notify(`🛡️ Verificação manual pendente: **${c.roblox_name}** ↔ **${U.username || U.id}** — código \`${c.code}\``);
+  return '⚠️ O Roblox não está disponibilizando a bio por API pública. Sua solicitação foi enviada à equipe para aprovação manual.';
+}
 async function linkFromDiscord(c, U) {
   const byRb = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id), byDc = one('SELECT * FROM users WHERE discord_id=?', U.id);
   if (byRb && byRb.discord_id && byRb.discord_id !== U.id) { vlog(byRb, 'duplicada', 'Outro Discord tentou vincular esta conta Roblox', 'sistema'); return '❌ Esta conta Roblox já está vinculada a outro Discord. Procure a equipe.'; }
@@ -570,7 +612,10 @@ async function handleInter(i, res) {
   if (ns === 'v' && act === 'check') {
     res.json(DEFER);
     try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND discord_id=?', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
-      if (!(await robloxBio(c.roblox_id)).includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.'); return follow(i, await linkFromDiscord(c, U)); }
+      const bio = await robloxBio(c.roblox_id);
+      if (bio === null) return follow(i, queueManualDiscordVerification(c, U));
+      if (!bio.includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.');
+      return follow(i, await linkFromDiscord(c, U)); }
     catch { return follow(i, 'Falha ao verificar. Tente novamente.'); }
   }
   return res.json(ephem('Ação desconhecida.'));
