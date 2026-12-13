@@ -35,6 +35,7 @@ try { db.exec('ALTER TABLE communities ADD COLUMN cdp_minutes INTEGER DEFAULT 0'
 if (!one('SELECT 1 FROM shop')) [['Remover CDP', 'Zera seu tempo de espera (CDP) em todas as divisões.', 600, 'cdp', ''], ['Borda Dourada', 'Borda dourada no avatar do perfil.', 180, 'frame', 'gold'], ['Aura de Fogo', 'Borda laranja flamejante.', 260, 'frame', 'fire'], ['Brilho Verde', 'Aura verde neon.', 140, 'frame', 'green'], ['Selo ELITE', 'Borda azul de elite.', 350, 'frame', 'elite']].forEach(i => run('INSERT INTO shop(name,descr,price,kind,css) VALUES(?,?,?,?,?)', ...i));
 const getS = k => one('SELECT v FROM settings WHERE k=?', k)?.v;
 const setS = (k, v) => run('INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v', k, String(v));
+setS('verif_mode', 'auto');
 const bal = uid => one('SELECT COALESCE(SUM(delta),0) n FROM coin_log WHERE user_id=?', uid).n;
 const earn = (uid, d, why) => run('INSERT INTO coin_log(user_id,delta,reason) VALUES(?,?,?)', uid, d, why);
 const cdpLeft = (rid, cid) => {
@@ -149,29 +150,14 @@ app.post('/api/verify/check', wrap(async (req, res) => {
   if (!c) return res.status(400).json({ error: 'Código expirado. Gere outro.' });
   const bio = await robloxBio(c.roblox_id);
   if (bio === null) {
-    let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
-    if (u?.blocked) return res.status(403).json({ error: 'Usuário bloqueado.' });
-    if (u?.verified) return res.status(409).json({ error: 'Esta conta já está cadastrada. Entre pelo Discord vinculado ou procure a equipe.' });
-    if (!u) {
-      run('INSERT INTO users(roblox_id,roblox_name,verified,verif_status) VALUES(?,?,0,?)', c.roblox_id, c.roblox_name, 'pendente');
-      u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
-    } else {
-      run('UPDATE users SET roblox_name=?,verif_status=? WHERE id=?', c.roblox_name, 'pendente', u.id);
-      u = one('SELECT * FROM users WHERE id=?', u.id);
-    }
-    run('UPDATE codes SET used=1 WHERE code=?', c.code);
-    vlog(u, 'pendente', `Roblox não disponibilizou a bio; código informado: ${c.code}`, 'sistema');
-    log(c.roblox_name, 'verificacao_site_pendente', c.code);
-    notify(`🛡️ Verificação manual pendente: **${c.roblox_name}** — código informado: \`${c.code}\``);
-    setSess(res, u.id, req.headers['user-agent']);
-    return res.json({ ok: 1, pending: true });
+    return res.status(503).json({ error: 'O Roblox não está disponibilizando a bio pela API pública. Não foi possível verificar esta conta.' });
   }
   if (!bio.includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
   run('UPDATE codes SET used=1 WHERE code=?', c.code);
   const adm = (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(c.roblox_name.toLowerCase()) ? 1 : 0;
-  const manual = getS('verif_mode') === 'manual' && !adm; let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
-  if (!u) { run('INSERT INTO users(roblox_id,roblox_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?)', c.roblox_id, c.roblox_name, manual ? 0 : 1, adm, manual ? 'pendente' : 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); vlog(u, manual ? 'pendente' : 'aprovada', 'verificação pela bio', 'sistema'); }
-  else { const v = u.verified || !manual; run('UPDATE users SET roblox_name=?,verified=?,is_admin=MAX(is_admin,?),verif_status=? WHERE id=?', c.roblox_name, v ? 1 : 0, adm, v ? 'aprovada' : 'pendente', u.id); if (!u.verified) vlog(u, v ? 'aprovada' : 'pendente', 'nova verificação pela bio', 'sistema'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); }
+  let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
+  if (!u) { run('INSERT INTO users(roblox_id,roblox_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?)', c.roblox_id, c.roblox_name, 1, adm, 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); vlog(u, 'aprovada', 'verificação pela bio', 'sistema'); }
+  else { run('UPDATE users SET roblox_name=?,verified=1,is_admin=MAX(is_admin,?),verif_status=? WHERE id=?', c.roblox_name, adm, 'aprovada', u.id); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); vlog(u, 'aprovada', 'nova verificação pela bio', 'sistema'); }
   if (u.blocked) return res.status(403).json({ error: 'Usuário bloqueado.' });
   setSess(res, u.id, req.headers['user-agent']); log(c.roblox_name, 'login', 'verificação por bio'); res.json({ ok: 1, pending: !u.verified });
 }));
@@ -490,9 +476,7 @@ app.get('/api/admin/verif', needPerm('verificacao'), (req, res) => {
 });
 app.get('/api/admin/verif/log', needPerm('verificacao'), (req, res) => res.json(q('SELECT * FROM verif_log WHERE user_id=? ORDER BY id DESC LIMIT 50', +req.query.user)));
 app.post('/api/admin/verif/:id/decide', needPerm('verificacao'), (req, res) => {
-  const u = one('SELECT * FROM users WHERE id=?', +req.params.id); if (!u || u.verif_status !== 'pendente') return res.status(400).json({ error: 'Esta verificação não está pendente.' });
-  const ok = !!req.body.approve, note = String(req.body.note || '').slice(0, 200); run('UPDATE users SET verified=?,verif_status=? WHERE id=?', ok ? 1 : 0, ok ? 'aprovada' : 'recusada', u.id);
-  vlog(u, ok ? 'aprovada' : 'recusada', note, req.user.roblox_name); notifyUser(u.id, ok ? 'Sua verificação foi aprovada!' : 'Sua verificação foi recusada. ' + note); log(req.user.roblox_name, ok ? 'verificacao_aprovada' : 'verificacao_recusada', u.roblox_name); res.json({ ok: 1 });
+  return res.status(403).json({ error: 'A aprovação manual está desativada. Verificações são feitas pela bio.' });
 });
 app.post('/api/admin/verif/:id/unlink', needPerm('verificacao'), (req, res) => {
   const u = one('SELECT * FROM users WHERE id=?', +req.params.id), what = req.body.what === 'roblox' ? 'roblox' : 'discord'; if (!u) return res.sendStatus(404);
@@ -521,36 +505,15 @@ const follow = (i, content, components, embeds) => fetch(`https://discord.com/ap
 const fields = i => { const v = {}; (i.data.components || []).forEach(r => r.components.forEach(c => { v[c.custom_id] = c.value; })); return v; };
 const adminNick = n => (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(String(n).toLowerCase());
 const mkProtocol = () => { const day = new Date().toISOString().slice(0, 10).replace(/-/g, ''); return `EB-${day}-${String(one('SELECT COUNT(*) n FROM tickets WHERE protocol LIKE ?', `EB-${day}-%`).n + 1).padStart(4, '0')}`; };
-function queueManualDiscordVerification(c, U) {
-  const byRb = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id), byDc = one('SELECT * FROM users WHERE discord_id=?', U.id);
-  if (byRb?.blocked) return '❌ Esta conta está bloqueada. Procure a equipe.';
-  if (byRb?.discord_id && byRb.discord_id !== U.id) { vlog(byRb, 'duplicada', 'Outro Discord tentou vincular esta conta Roblox', 'sistema'); return '❌ Esta conta Roblox já está vinculada a outro Discord. Procure a equipe.'; }
-  if (byDc && byDc.roblox_id !== c.roblox_id) { vlog(byDc, 'duplicada', 'Discord já vinculado a outra conta Roblox', 'sistema'); return '❌ Seu Discord já está vinculado a outra conta Roblox. Procure a equipe.'; }
-  if (byRb?.verified && byRb.discord_id === U.id) return '✅ Esta conta já está verificada.';
-  let u = byRb;
-  if (!u) {
-    run('INSERT INTO users(roblox_id,roblox_name,discord_id,discord_name,verified,verif_status) VALUES(?,?,?,?,0,?)', c.roblox_id, c.roblox_name, U.id, U.username, 'pendente');
-    u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
-  } else {
-    run('UPDATE users SET discord_id=?,discord_name=?,roblox_name=?,verif_status=? WHERE id=?', U.id, U.username, c.roblox_name, 'pendente', u.id);
-    u = one('SELECT * FROM users WHERE id=?', u.id);
-  }
-  run('UPDATE codes SET used=1 WHERE code=?', c.code);
-  vlog(u, 'pendente', `Roblox não disponibilizou a bio; código informado: ${c.code}`, 'sistema');
-  log(c.roblox_name, 'verificacao_discord_pendente', U.username || U.id);
-  notify(`🛡️ Verificação manual pendente: **${c.roblox_name}** ↔ **${U.username || U.id}** — código \`${c.code}\``);
-  return '⚠️ O Roblox não está disponibilizando a bio por API pública. Sua solicitação foi enviada à equipe para aprovação manual.';
-}
 async function linkFromDiscord(c, U) {
   const byRb = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id), byDc = one('SELECT * FROM users WHERE discord_id=?', U.id);
   if (byRb && byRb.discord_id && byRb.discord_id !== U.id) { vlog(byRb, 'duplicada', 'Outro Discord tentou vincular esta conta Roblox', 'sistema'); return '❌ Esta conta Roblox já está vinculada a outro Discord. Procure a equipe.'; }
   if (byDc && byDc.roblox_id !== c.roblox_id) { vlog(byDc, 'duplicada', 'Discord já vinculado a outra conta Roblox', 'sistema'); return '❌ Seu Discord já está vinculado a outra conta Roblox. Procure a equipe.'; }
   run('UPDATE codes SET used=1 WHERE code=?', c.code);
-  const adm = adminNick(c.roblox_name), manual = getS('verif_mode') === 'manual' && !adm; let u = byRb;
-  if (!u) { run('INSERT INTO users(roblox_id,roblox_name,discord_id,discord_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?,?,?)', c.roblox_id, c.roblox_name, U.id, U.username, manual ? 0 : 1, adm ? 1 : 0, manual ? 'pendente' : 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); }
-  else { const v = u.verified || !manual; run('UPDATE users SET discord_id=?,discord_name=?,roblox_name=?,verified=?,verif_status=? WHERE id=?', U.id, U.username, c.roblox_name, v ? 1 : 0, v ? 'aprovada' : 'pendente', u.id); u = one('SELECT * FROM users WHERE id=?', u.id); }
-  vlog(u, u.verified ? 'aprovada' : 'pendente', 'verificação pelo painel do Discord', 'sistema'); log(c.roblox_name, 'verificacao_discord', U.username || U.id);
-  if (!u.verified) return '⏳ Conta confirmada! Aguarde a aprovação da equipe. Você será avisado.';
+  const adm = adminNick(c.roblox_name); let u = byRb;
+  if (!u) { run('INSERT INTO users(roblox_id,roblox_name,discord_id,discord_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?,?,?)', c.roblox_id, c.roblox_name, U.id, U.username, 1, adm ? 1 : 0, 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); }
+  else { run('UPDATE users SET discord_id=?,discord_name=?,roblox_name=?,verified=1,verif_status=? WHERE id=?', U.id, U.username, c.roblox_name, 'aprovada', u.id); u = one('SELECT * FROM users WHERE id=?', u.id); }
+  vlog(u, 'aprovada', 'verificação pelo painel do Discord', 'sistema'); log(c.roblox_name, 'verificacao_discord', U.username || U.id);
   const r = await syncMember(u).catch(() => []); return `✅ Verificado como **${u.roblox_name}**! ${r.some(x => x.ok) ? 'Seus cargos foram atualizados.' : 'A equipe ainda não configurou os cargos deste servidor.'}`;
 }
 async function handleInter(i, res) {
@@ -613,7 +576,7 @@ async function handleInter(i, res) {
     res.json(DEFER);
     try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND discord_id=?', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
       const bio = await robloxBio(c.roblox_id);
-      if (bio === null) return follow(i, queueManualDiscordVerification(c, U));
+      if (bio === null) return follow(i, '❌ O Roblox não está disponibilizando a bio pela API pública. Não foi possível verificar esta conta.');
       if (!bio.includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.');
       return follow(i, await linkFromDiscord(c, U)); }
     catch { return follow(i, 'Falha ao verificar. Tente novamente.'); }
@@ -814,7 +777,7 @@ A.post('/image', (req, res) => {
 });
 A.put('/communities/:id/recruit', (req, res) => { run('UPDATE communities SET recruit_role=? WHERE id=?', +req.body.role_id || null, +req.params.id); log(req.user.roblox_name, 'recrutamento_config', '#' + req.params.id); res.json({ ok: 1 }); });
 
-A.post('/verif-mode', (req, res) => { setS('verif_mode', req.body.manual ? 'manual' : 'auto'); log(req.user.roblox_name, 'modo_verificacao', req.body.manual ? 'manual' : 'automático'); res.json({ ok: 1 }); });
+A.post('/verif-mode', (req, res) => { setS('verif_mode', 'auto'); log(req.user.roblox_name, 'modo_verificacao', 'automático'); res.json({ ok: 1, manual: false }); });
 A.get('/perms', (_q, res) => res.json({ modules: MODS, users: q('SELECT id,roblox_name FROM users WHERE verified=1 ORDER BY roblox_name LIMIT 500'), perms: q('SELECT p.user_id,p.module,u.roblox_name FROM perms p JOIN users u ON u.id=p.user_id ORDER BY u.roblox_name') }));
 A.post('/perms', (req, res) => {
   const m = req.body.module, u = one('SELECT * FROM users WHERE id=?', +req.body.user_id); if (!MODS.includes(m) || !u) return res.status(400).json({ error: 'Módulo ou usuário inválido.' });
