@@ -22,3 +22,6 @@ No Railway não defina PORT. Monte um Volume em /app/data (banco e comprovantes)
 
 ## Aceite automático (EB principal)
 O site aceita sozinho os pedidos de entrada do grupo principal a cada minuto (precisa de ROBLOX_API_KEY). Para desligar: AUTO_ACCEPT=0. O cargo de recruta é o 'ID do cargo RECRUTA' da comunidade principal, no Painel Administrativo.
+
+## Login oficial do Roblox (recomendado)
+Crie um app OAuth 2.0 em create.roblox.com → Credenciais. Redirect URL: BASE_URL/auth/roblox/callback. Escopos: openid e profile. Coloque ROBLOX_OAUTH_CLIENT_ID e ROBLOX_OAUTH_CLIENT_SECRET nas variáveis. Com isso o site e o painel do Discord passam a usar o login oficial; a verificação pela bio ou pelo status continua como alternativa.

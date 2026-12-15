@@ -81,6 +81,9 @@ run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.5.0',
 run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.6.0', '06/12/2026', JSON.stringify({
   novidades: ['Documentos (regras e outros textos) com link para compartilhar, públicos ou só para membros', 'Formulários com perguntas curtas, longas e de múltipla escolha, link para compartilhar e painel de respostas', 'Só quem tem um cargo autorizado no servidor do Discord (configurado no painel) cria documentos e formulários'],
   melhorias: [], correcoes: [], modulos: ['Documentos', 'Formulários'] }));
+run('INSERT OR IGNORE INTO changelog(version,date,data) VALUES(?,?,?)', '2.7.0', '14/12/2026', JSON.stringify({
+  novidades: ['Login oficial do Roblox (OAuth) no site e no painel de verificação do Discord, sem depender da bio'],
+  melhorias: ['A verificação pela bio também aceita o código no status do perfil'], correcoes: ['Quando o Roblox não entrega a bio pela API, o site avisa com clareza e indica o login oficial'], modulos: ['Login oficial do Roblox'] }));
 const MODS = ['tickets', 'tickets_admin', 'verificacao'];
 const hasPerm = (u, m) => !!u && (!!u.is_admin || isOwner(u) || !!one('SELECT 1 FROM perms WHERE user_id=? AND module=?', u.id, m));
 const needPerm = m => (req, res, next) => needVerified(req, res, () => hasPerm(req.user, m) ? next() : res.status(403).json({ error: 'Sem permissão para este módulo.' }));
@@ -98,12 +101,27 @@ db.exec(`CREATE TABLE IF NOT EXISTS doc_roles(guild_id TEXT, role_id TEXT, PRIMA
 CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, title TEXT, body TEXT, vis TEXT DEFAULT 'publico', author_id INTEGER, author TEXT, created INTEGER, updated INTEGER);
 CREATE TABLE IF NOT EXISTS forms(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, title TEXT, descr TEXT, fields TEXT, open INTEGER DEFAULT 1, author_id INTEGER, author TEXT, created INTEGER);
 CREATE TABLE IF NOT EXISTS form_resp(id INTEGER PRIMARY KEY, form_id INTEGER, user_id INTEGER, nick TEXT, answers TEXT, at INTEGER, UNIQUE(form_id,user_id));`);
+db.exec('CREATE TABLE IF NOT EXISTS oauth_states(state TEXT PRIMARY KEY, verifier TEXT, discord_id TEXT, discord_name TEXT, app_id TEXT, itoken TEXT, exp INTEGER)');
 // ---------- helpers ----------
 const jget = async (u, o) => { const r = await fetch(u, o); if (!r.ok) throw new Error(`${r.status} ${u}`); return r.json(); };
 const robloxByName = async n => (await jget('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ usernames: [n], excludeBannedUsers: true }) })).data[0];
 const robloxBio = async id => {
-  const user = await jget(`https://users.roblox.com/v1/users/${id}`);
-  return Object.prototype.hasOwnProperty.call(user, 'description') ? (user.description || '') : null;
+  const out = []; let endpointResponded = false, fieldAvailable = false, endpointError;
+  try {
+    const user = await jget(`https://users.roblox.com/v1/users/${id}`);
+    endpointResponded = true;
+    if (typeof user.description === 'string') { out.push(user.description); fieldAvailable = true; }
+  } catch (e) { endpointError = e; }
+  try {
+    const status = await jget(`https://users.roblox.com/v1/users/${id}/status`);
+    endpointResponded = true;
+    if (typeof status.status === 'string') { out.push(status.status); fieldAvailable = true; }
+  } catch (e) { if (!endpointError) endpointError = e; }
+  if (!fieldAvailable) {
+    if (!endpointResponded) throw endpointError || new Error('Roblox API indisponível.');
+    const e = new Error('bio_indisponivel'); e.code = 'bio'; throw e;
+  }
+  return out.join('\n');
 };
 const robloxRole = async (uid, gid) => { const d = (await jget(`https://groups.roblox.com/v2/users/${uid}/groups/roles`)).data; return d.find(g => g.group.id === +gid)?.role || null; };
 async function discord(method, p, body) {
@@ -148,16 +166,13 @@ app.post('/api/verify/start', wrap(async (req, res) => {
 app.post('/api/verify/check', wrap(async (req, res) => {
   const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>?', cookies(req).vc || '', Date.now());
   if (!c) return res.status(400).json({ error: 'Código expirado. Gere outro.' });
-  const bio = await robloxBio(c.roblox_id);
-  if (bio === null) {
-    return res.status(503).json({ error: 'O Roblox não está disponibilizando a bio pela API pública. Não foi possível verificar esta conta.' });
-  }
-  if (!bio.includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio do Roblox.' });
+  let bio; try { bio = await robloxBio(c.roblox_id); } catch (e) { return res.status(503).json({ error: e.code === 'bio' ? 'O Roblox não está disponibilizando a bio pela API pública agora. ' + (E.ROBLOX_OAUTH_CLIENT_ID && E.ROBLOX_OAUTH_CLIENT_SECRET ? 'Use o botão “Entrar com Roblox” (login oficial).' : 'Peça ao administrador para ativar o login oficial do Roblox.') : 'Falha ao consultar o Roblox. Tente novamente.' }); }
+  if (!bio.includes(c.code)) return res.status(400).json({ error: 'Código não encontrado na bio ou no status do Roblox.' });
   run('UPDATE codes SET used=1 WHERE code=?', c.code);
   const adm = (E.ADMIN_ROBLOX_NAMES || '').toLowerCase().split(',').map(x => x.trim()).includes(c.roblox_name.toLowerCase()) ? 1 : 0;
   let u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id);
-  if (!u) { run('INSERT INTO users(roblox_id,roblox_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?)', c.roblox_id, c.roblox_name, 1, adm, 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); vlog(u, 'aprovada', 'verificação pela bio', 'sistema'); }
-  else { run('UPDATE users SET roblox_name=?,verified=1,is_admin=MAX(is_admin,?),verif_status=? WHERE id=?', c.roblox_name, adm, 'aprovada', u.id); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); vlog(u, 'aprovada', 'nova verificação pela bio', 'sistema'); }
+  if (!u) { run('INSERT INTO users(roblox_id,roblox_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?)', c.roblox_id, c.roblox_name, 1, adm, 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); vlog(u, 'aprovada', 'verificação pela bio/status', 'sistema'); }
+  else { run('UPDATE users SET roblox_name=?,verified=1,is_admin=MAX(is_admin,?),verif_status=? WHERE id=?', c.roblox_name, adm, 'aprovada', u.id); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); vlog(u, 'aprovada', 'nova verificação pela bio/status', 'sistema'); }
   if (u.blocked) return res.status(403).json({ error: 'Usuário bloqueado.' });
   setSess(res, u.id, req.headers['user-agent']); log(c.roblox_name, 'login', 'verificação por bio'); res.json({ ok: 1, pending: !u.verified });
 }));
@@ -472,11 +487,11 @@ app.post('/api/notifs/read', needVerified, (req, res) => { run('UPDATE notifs SE
 app.get('/api/admin/verif', needPerm('verificacao'), (req, res) => {
   const f = req.query, w = [], a = []; if (f.status) { w.push('verif_status=?'); a.push(f.status); } if (f.q) { w.push('(roblox_name LIKE ? OR CAST(roblox_id AS TEXT)=? OR discord_id=? OR discord_name LIKE ?)'); a.push(`%${f.q}%`, f.q, f.q, `%${f.q}%`); }
   const c = s => one(`SELECT COUNT(*) n FROM users WHERE ${s}`).n;
-  res.json({ counts: { pendente: c("verif_status='pendente'"), aprovada: c("verif_status='aprovada'"), recusada: c("verif_status='recusada'"), discord: c('discord_id IS NOT NULL'), duplicadas: one("SELECT COUNT(*) n FROM verif_log WHERE status='duplicada'").n }, manual: getS('verif_mode') === 'manual', users: q(`SELECT id,roblox_id,roblox_name,discord_id,discord_name,verified,verif_status,created_at FROM users ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY id DESC LIMIT 100`, ...a), recent: q('SELECT * FROM verif_log ORDER BY id DESC LIMIT 15') });
+  res.json({ counts: { pendente: c("verif_status='pendente'"), aprovada: c("verif_status='aprovada'"), recusada: c("verif_status='recusada'"), discord: c('discord_id IS NOT NULL'), duplicadas: one("SELECT COUNT(*) n FROM verif_log WHERE status='duplicada'").n }, manual: false, users: q(`SELECT id,roblox_id,roblox_name,discord_id,discord_name,verified,verif_status,created_at FROM users ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY id DESC LIMIT 100`, ...a), recent: q('SELECT * FROM verif_log ORDER BY id DESC LIMIT 15') });
 });
 app.get('/api/admin/verif/log', needPerm('verificacao'), (req, res) => res.json(q('SELECT * FROM verif_log WHERE user_id=? ORDER BY id DESC LIMIT 50', +req.query.user)));
 app.post('/api/admin/verif/:id/decide', needPerm('verificacao'), (req, res) => {
-  return res.status(403).json({ error: 'A aprovação manual está desativada. Verificações são feitas pela bio.' });
+  res.status(403).json({ error: 'A aprovação manual de verificações está desativada.' });
 });
 app.post('/api/admin/verif/:id/unlink', needPerm('verificacao'), (req, res) => {
   const u = one('SELECT * FROM users WHERE id=?', +req.params.id), what = req.body.what === 'roblox' ? 'roblox' : 'discord'; if (!u) return res.sendStatus(404);
@@ -509,6 +524,7 @@ async function linkFromDiscord(c, U) {
   const byRb = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id), byDc = one('SELECT * FROM users WHERE discord_id=?', U.id);
   if (byRb && byRb.discord_id && byRb.discord_id !== U.id) { vlog(byRb, 'duplicada', 'Outro Discord tentou vincular esta conta Roblox', 'sistema'); return '❌ Esta conta Roblox já está vinculada a outro Discord. Procure a equipe.'; }
   if (byDc && byDc.roblox_id !== c.roblox_id) { vlog(byDc, 'duplicada', 'Discord já vinculado a outra conta Roblox', 'sistema'); return '❌ Seu Discord já está vinculado a outra conta Roblox. Procure a equipe.'; }
+  if (byRb?.blocked) return '❌ Esta conta está bloqueada.';
   run('UPDATE codes SET used=1 WHERE code=?', c.code);
   const adm = adminNick(c.roblox_name); let u = byRb;
   if (!u) { run('INSERT INTO users(roblox_id,roblox_name,discord_id,discord_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?,?,?)', c.roblox_id, c.roblox_name, U.id, U.username, 1, adm ? 1 : 0, 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', c.roblox_id); }
@@ -556,7 +572,10 @@ async function handleInter(i, res) {
     return res.json({ type: 4, data: { content: `🔒 Atendimento **${t.protocol}** encerrado.${ow?.discord_id ? ` <@${ow.discord_id}>, avalie:` : ''}`, allowed_mentions: { users: ow?.discord_id ? [ow.discord_id] : [] }, components: [{ type: 1, components: [1, 2, 3, 4, 5].map(n => ({ type: 2, style: 2, label: n + '★', custom_id: `eb:t:rate:${t.id}:${n}` })) }] } });
   }
   if (ns === 't' && act === 'rate') { const t = tk(a1), n = +a2; if (!t || !su || t.user_id !== su.id || t.status !== 'fechado' || t.rating || !(n >= 1 && n <= 5)) return res.json(ephem('Avaliação indisponível.')); run('UPDATE tickets SET rating=? WHERE id=?', n, t.id); log(su.roblox_name, 'ticket_avaliado', `${t.protocol} ${n}★`); res.json({ type: 7, data: { content: `Obrigado pela avaliação de ${n}★!`, components: [] } }); if (t.thread_id) dapi('PATCH', `/channels/${t.thread_id}`, { archived: true, locked: true }).catch(() => {}); return; }
-  if (id === 'eb:v:start') return res.json({ type: 9, data: { custom_id: 'eb:v:nick', title: 'Verificação', components: [{ type: 1, components: [{ type: 4, custom_id: 'nick', style: 1, label: 'Seu nick do Roblox', required: true, max_length: 40 }] }] } });
+  if (id === 'eb:v:start') {
+    if (RB_OAUTH()) { const tok = crypto.randomBytes(24).toString('hex'); run('INSERT INTO oauth_states(state,discord_id,discord_name,app_id,itoken,exp) VALUES(?,?,?,?,?,?)', tok, U.id, U.username || '', i.application_id, i.token, Date.now() + 10 * 6e4); return res.json(ephem('Clique no botão para entrar com o **Roblox (login oficial)**. É rápido e você não precisa mexer na bio.', [{ type: 1, components: [{ type: 2, style: 5, label: 'Entrar com Roblox', url: `${BASE}/auth/roblox/start?d=${tok}` }] }])); }
+    return res.json({ type: 9, data: { custom_id: 'eb:v:nick', title: 'Verificação', components: [{ type: 1, components: [{ type: 4, custom_id: 'nick', style: 1, label: 'Seu nick do Roblox', required: true, max_length: 40 }] }] } });
+  }
   if (id === 'eb:v:nick') {
     if (limited('vd' + U.id, 8, 36e5)) return res.json(ephem('Muitas tentativas. Aguarde um pouco.')); res.json(DEFER);
     try { const r = await robloxByName(String(fields(i).nick || '').trim()); if (!r) return follow(i, '❌ Conta Roblox não encontrada.');
@@ -575,10 +594,8 @@ async function handleInter(i, res) {
   if (ns === 'v' && act === 'check') {
     res.json(DEFER);
     try { const c = one('SELECT * FROM codes WHERE code=? AND used=0 AND expires>? AND discord_id=?', a1, Date.now(), U.id); if (!c) return follow(i, '⌛ Código expirado ou inválido. Clique em Verificar no painel para gerar outro.');
-      const bio = await robloxBio(c.roblox_id);
-      if (bio === null) return follow(i, '❌ O Roblox não está disponibilizando a bio pela API pública. Não foi possível verificar esta conta.');
-      if (!bio.includes(c.code)) return follow(i, '❌ Não encontrei o código na bio do seu Roblox. Salve a bio e tente de novo.');
-      return follow(i, await linkFromDiscord(c, U)); }
+      let bio; try { bio = await robloxBio(c.roblox_id); } catch (e) { return follow(i, e.code === 'bio' ? '⚠️ O Roblox não está disponibilizando a bio pela API pública agora. Clique em **Verificar** no painel de novo e use o login oficial do Roblox.' : 'Falha ao consultar o Roblox. Tente novamente.'); }
+      if (!bio.includes(c.code)) return follow(i, '❌ Não encontrei o código na bio ou no status do seu Roblox. Salve e tente de novo.'); return follow(i, await linkFromDiscord(c, U)); }
     catch { return follow(i, 'Falha ao verificar. Tente novamente.'); }
   }
   return res.json(ephem('Ação desconhecida.'));
@@ -663,6 +680,38 @@ app.post('/f/:slug', (req, res) => {
   if (limited('fr' + req.user.id, 10, 36e5)) return err('Muitas tentativas.', 429); const fl = JSON.parse(f.fields), a = Array.isArray(req.body.answers) ? req.body.answers : [], out = [];
   for (let i = 0; i < fl.length; i++) { const v = String(a[i] == null ? '' : a[i]).trim().slice(0, 2000); if (fl[i].required && !v) return err(`Responda: ${fl[i].label}`); if (v && fl[i].type === 'choice' && !fl[i].options.includes(v)) return err(`Opção inválida em: ${fl[i].label}`); out.push(v); }
   try { run('INSERT INTO form_resp(form_id,user_id,nick,answers,at) VALUES(?,?,?,?,?)', f.id, req.user.id, req.user.roblox_name, JSON.stringify(out), Date.now()); } catch { return err('Você já respondeu este formulário.', 409); } log(req.user.roblox_name, 'formulario_respondido', f.title); res.json({ ok: 1 });
+});
+
+const RB_OAUTH = () => !!(E.ROBLOX_OAUTH_CLIENT_ID && E.ROBLOX_OAUTH_CLIENT_SECRET), RB_REDIRECT = BASE + '/auth/roblox/callback', b64u = b => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function webLogin(rid, rname) {
+  const adm = adminNick(rname) ? 1 : 0; let u = one('SELECT * FROM users WHERE roblox_id=?', rid);
+  if (!u) { run('INSERT INTO users(roblox_id,roblox_name,verified,is_admin,verif_status) VALUES(?,?,?,?,?)', rid, rname, 1, adm, 'aprovada'); u = one('SELECT * FROM users WHERE roblox_id=?', rid); vlog(u, 'aprovada', 'login oficial do Roblox', 'sistema'); }
+  else { run('UPDATE users SET roblox_name=?,verified=1,is_admin=MAX(is_admin,?),verif_status=? WHERE id=?', rname, adm, 'aprovada', u.id); if (!u.verified) vlog(u, 'aprovada', 'login oficial do Roblox', 'sistema'); u = one('SELECT * FROM users WHERE roblox_id=?', rid); }
+  return u;
+}
+app.get('/api/auth/config', (req, res) => res.json({ robloxOauth: RB_OAUTH() }));
+app.get('/auth/roblox/start', (req, res) => {
+  if (!RB_OAUTH()) return res.status(503).send(page('Login do Roblox indisponível', '<p>O administrador ainda não configurou o login oficial do Roblox (ROBLOX_OAUTH_CLIENT_ID e ROBLOX_OAUTH_CLIENT_SECRET).</p>'));
+  if (limited('rs' + req.ip, 20, 36e5)) return res.status(429).send(page('Muitas tentativas', '<p>Aguarde um pouco e tente de novo.</p>'));
+  run('DELETE FROM oauth_states WHERE exp<=?', Date.now());
+  const verifier = b64u(crypto.randomBytes(32)); let st = String(req.query.d || ''); const row = st && one('SELECT * FROM oauth_states WHERE state=? AND exp>?', st, Date.now());
+  if (row) run('UPDATE oauth_states SET verifier=?,exp=? WHERE state=?', verifier, Date.now() + 10 * 6e4, st);
+  else { if (st) return res.status(400).send(page('Link expirado', '<p>Volte ao Discord e clique em Verificar de novo.</p>')); st = crypto.randomBytes(24).toString('hex'); run('INSERT INTO oauth_states(state,verifier,exp) VALUES(?,?,?)', st, verifier, Date.now() + 10 * 6e4); }
+  res.redirect('https://apis.roblox.com/oauth/v1/authorize?' + new URLSearchParams({ client_id: E.ROBLOX_OAUTH_CLIENT_ID, redirect_uri: RB_REDIRECT, scope: 'openid profile', response_type: 'code', state: st, code_challenge: b64u(crypto.createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256' }));
+});
+app.get('/auth/roblox/callback', async (req, res) => {
+  const fail = (t, m) => res.status(400).send(page(t, `<p>${esc(m)}</p>`));
+  try {
+    if (req.query.error) return fail('Login cancelado', String(req.query.error_description || req.query.error));
+    const row = one('SELECT * FROM oauth_states WHERE state=? AND exp>?', String(req.query.state || ''), Date.now()); if (!row || !row.verifier || !req.query.code) return fail('Link expirado', 'Volte ao site (ou ao Discord) e tente entrar de novo.');
+    run('DELETE FROM oauth_states WHERE state=?', row.state);
+    const r = await fetch('https://apis.roblox.com/oauth/v1/token', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'authorization_code', code: String(req.query.code), client_id: E.ROBLOX_OAUTH_CLIENT_ID, client_secret: E.ROBLOX_OAUTH_CLIENT_SECRET, redirect_uri: RB_REDIRECT, code_verifier: row.verifier }) }), tk = await r.json();
+    if (!r.ok || !tk.access_token) return fail('O Roblox recusou o login', String(tk.error_description || tk.error || r.status));
+    const ui = await jget('https://apis.roblox.com/oauth/v1/userinfo', { headers: { Authorization: 'Bearer ' + tk.access_token } }), rid = +ui.sub, rname = String(ui.preferred_username || ui.nickname || ui.name || '');
+    if (!(rid > 0) || !rname) return fail('Resposta inesperada do Roblox', 'Não foi possível identificar a conta.');
+    if (row.discord_id) { const msg = await linkFromDiscord({ roblox_id: rid, roblox_name: rname, code: 'oauth:' + row.state }, { id: row.discord_id, username: row.discord_name }); if (row.app_id && row.itoken) follow({ application_id: row.app_id, token: row.itoken }, msg); return res.send(page('Conta verificada', `<p>${esc(msg.replace(/[*`]/g, ''))}</p><p>Pode voltar ao Discord.</p>`)); }
+    const u = webLogin(rid, rname); if (u.blocked) return fail('Conta bloqueada', 'Esta conta está bloqueada.'); setSess(res, u.id, req.headers['user-agent']); log(rname, 'login', 'login oficial do Roblox'); res.redirect('/');
+  } catch (e) { fail('Erro ao entrar com o Roblox', String(e.message).slice(0, 120)); }
 });
 
 // ---------- admin ----------
@@ -777,7 +826,7 @@ A.post('/image', (req, res) => {
 });
 A.put('/communities/:id/recruit', (req, res) => { run('UPDATE communities SET recruit_role=? WHERE id=?', +req.body.role_id || null, +req.params.id); log(req.user.roblox_name, 'recrutamento_config', '#' + req.params.id); res.json({ ok: 1 }); });
 
-A.post('/verif-mode', (req, res) => { setS('verif_mode', 'auto'); log(req.user.roblox_name, 'modo_verificacao', 'automático'); res.json({ ok: 1, manual: false }); });
+A.post('/verif-mode', (_req, res) => res.status(403).json({ error: 'A aprovação manual de verificações está desativada.' }));
 A.get('/perms', (_q, res) => res.json({ modules: MODS, users: q('SELECT id,roblox_name FROM users WHERE verified=1 ORDER BY roblox_name LIMIT 500'), perms: q('SELECT p.user_id,p.module,u.roblox_name FROM perms p JOIN users u ON u.id=p.user_id ORDER BY u.roblox_name') }));
 A.post('/perms', (req, res) => {
   const m = req.body.module, u = one('SELECT * FROM users WHERE id=?', +req.body.user_id); if (!MODS.includes(m) || !u) return res.status(400).json({ error: 'Módulo ou usuário inválido.' });
